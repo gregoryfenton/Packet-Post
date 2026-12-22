@@ -2,6 +2,8 @@
 
 **Release candidate 1.0.0rc1** · Linux desktop packet mail for LinBPQ.
 
+**[Detailed setup guide](docs/SETUP.md)** covers the LinBPQ configuration, client setup, testing and troubleshooting.
+
 Maintained by Greg M0ODZ.
 
 ![Packet Post inbox with an example attachment](docs/packet-post-inbox.png)
