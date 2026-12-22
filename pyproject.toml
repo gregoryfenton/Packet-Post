@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pmmlinux"
+version = "1.0.0rc1"
+description = "Packet Post, a Linux desktop packet mail client for LinBPQ"
+maintainers = [{name = "Greg M0ODZ"}]
+requires-python = ">=3.10"
+
+[project.scripts]
+pmmlinux = "pmmlinux.app:main"
+packet-post = "pmmlinux.app:main"
+
+[tool.setuptools.packages.find]
+include = ["pmmlinux*"]
+
+[tool.setuptools.package-data]
+pmmlinux = ["assets/*.png", "assets/*.svg"]

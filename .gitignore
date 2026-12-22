@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+*.log
+backups/
+/info.txt
+*.sqlite3
+*.sqlite3-*
+
+b2f-helper/packetpost-b2f

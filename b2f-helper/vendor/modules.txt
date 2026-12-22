@@ -1,0 +1,9 @@
+# github.com/la5nta/wl2k-go v1.0.3
+## explicit; go 1.26.0
+github.com/la5nta/wl2k-go/fbb
+github.com/la5nta/wl2k-go/lzhuf
+github.com/la5nta/wl2k-go/transport
+# github.com/paulrosania/go-charset v0.0.0-20190326053356-55c9d7a5834c
+## explicit
+github.com/paulrosania/go-charset/charset
+github.com/paulrosania/go-charset/data

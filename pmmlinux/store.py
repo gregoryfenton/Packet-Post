@@ -1,0 +1,250 @@
+"""Local mail and preferences, stored under the user's data directory."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from datetime import datetime, timezone
+
+
+def utc_stamp():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def data_path():
+    root = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    return root / "pmmlinux" / "mail.sqlite3"
+
+
+class Store:
+    def __init__(self, path=None):
+        self.path = Path(path or data_path())
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS mail (
+          id INTEGER PRIMARY KEY, folder TEXT NOT NULL, node TEXT NOT NULL DEFAULT '',
+          number INTEGER, bid TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'P',
+          sender TEXT NOT NULL DEFAULT '', recipient TEXT NOT NULL DEFAULT '',
+          subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+          date TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0,
+          state TEXT NOT NULL DEFAULT '', previous_folder TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS remote_mail ON mail(node, number, bid)
+          WHERE number IS NOT NULL AND node <> '' AND folder IN ('Inbox','Trash');
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+          address TEXT NOT NULL UNIQUE, notes TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS profiles (name TEXT PRIMARY KEY, config TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, date TEXT NOT NULL,
+          operation TEXT NOT NULL, result TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS attachments (id INTEGER PRIMARY KEY, mail_id INTEGER NOT NULL,
+          name TEXT NOT NULL, data BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS pop_seen (node TEXT NOT NULL, uid TEXT NOT NULL, PRIMARY KEY(node,uid));
+        """)
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(mail)")}
+        for name, definition in (("stored_at", "TEXT NOT NULL DEFAULT ''"),
+                                 ("b2f_complete", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("flagged", "INTEGER NOT NULL DEFAULT 0")):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE mail ADD COLUMN {name} {definition}")
+        self.db.execute("UPDATE mail SET stored_at=? WHERE stored_at=''", (utc_stamp(),))
+        # An interrupted send may already have reached the BBS.
+        self.db.execute("UPDATE mail SET state='Unconfirmed' WHERE state='Sending'")
+        self.db.commit()
+
+    def close(self):
+        self.db.close()
+
+    def attachments(self, mail_id):
+        return self.db.execute("SELECT id, name, data FROM attachments WHERE mail_id=? ORDER BY id", (mail_id,)).fetchall()
+
+    def attachment_ids(self):
+        return {r[0] for r in self.db.execute("SELECT DISTINCT mail_id FROM attachments")}
+
+    def backup(self, destination):
+        destination = Path(destination).resolve()
+        if destination == self.path.resolve():
+            raise ValueError("Choose a different backup file")
+        fd, temporary = tempfile.mkstemp(prefix=".packet-post-backup-", dir=destination.parent)
+        os.close(fd)
+        try:
+            with sqlite3.connect(temporary) as target:
+                self.db.backup(target)
+            os.replace(temporary, destination)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def restore_backup(self, source):
+        source = Path(source).resolve()
+        if source == self.path.resolve():
+            raise ValueError("Choose a different backup file")
+        with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as backup:
+            tables = {r[0] for r in backup.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"mail", "settings", "attachments", "contacts"} <= tables or backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("This is not a valid Packet Post backup")
+            backup.backup(self.db)
+
+    def set_attachments(self, mail_id, files):
+        with self.db:
+            self.db.execute("DELETE FROM attachments WHERE mail_id=?", (mail_id,))
+            self.db.executemany("INSERT INTO attachments(mail_id,name,data) VALUES (?,?,?)",
+                                [(mail_id, name, data) for name, data in files])
+
+    def find_bid(self, node, bid):
+        return self.db.execute("SELECT * FROM mail WHERE node=? AND bid=? AND folder IN ('Inbox','Trash','Archive') LIMIT 1",
+                               (node, bid)).fetchone()
+
+    def seen_pop(self, node):
+        return {r[0] for r in self.db.execute("SELECT uid FROM pop_seen WHERE node=?", (node,))}
+
+    def mark_pop(self, node, uid):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO pop_seen VALUES (?,?)", (node, uid))
+
+    def known_bids(self, node):
+        # Text-mode downloads can omit attachments. Offer them to B2F until a
+        # complete copy has actually been received.
+        return {r[0] for r in self.db.execute("SELECT bid FROM mail WHERE node=? AND bid<>'' AND b2f_complete=1", (node,))}
+
+    def settings(self):
+        return {r["key"]: json.loads(r["value"]) for r in self.db.execute("SELECT * FROM settings")}
+
+    def save_settings(self, values):
+        remember = bool(values.get("remember_password", False))
+        if remember:
+            # The optional password is stored in the local database.
+            self.path.chmod(0o600)
+        with self.db:
+            if not remember:
+                self.db.execute("DELETE FROM settings WHERE key='password'")
+            self.db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                                [(k, json.dumps(v)) for k, v in values.items() if k != "password" or remember])
+
+    def list(self, folder):
+        return self.db.execute("SELECT * FROM mail WHERE folder=? ORDER BY id DESC", (folder,)).fetchall()
+
+    def get(self, id):
+        return self.db.execute("SELECT * FROM mail WHERE id=?", (id,)).fetchone()
+
+    def add(self, **fields):
+        fields.setdefault("stored_at", utc_stamp())
+        keys = list(fields)
+        with self.db:
+            cur = self.db.execute(f"INSERT INTO mail ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
+                                  [fields[k] for k in keys])
+        return cur.lastrowid
+
+    def update(self, id, **fields):
+        with self.db:
+            self.db.execute(f"UPDATE mail SET {','.join(k+'=?' for k in fields)} WHERE id=?",
+                            [*fields.values(), id])
+
+    def known(self, node, number):
+        return self.db.execute("SELECT * FROM mail WHERE node=? AND number=? AND folder IN ('Inbox','Trash') ORDER BY id DESC LIMIT 1",
+                               (node, number)).fetchone()
+
+    def trash(self, id):
+        row = self.get(id)
+        if row["folder"] == "Trash":
+            return
+        self.update(id, folder="Trash", previous_folder=row["folder"])
+
+    def restore(self, id):
+        row = self.get(id)
+        if row["folder"] in ("Trash", "Archive"):
+            self.update(id, folder=row["previous_folder"] or "Inbox", previous_folder="")
+
+    def search(self, folder, query="", kind="", unread=False, flagged=False):
+        clauses, args = ["folder=?"], [folder]
+        if query:
+            clauses.append("instr(lower(sender || ' ' || recipient || ' ' || subject || ' ' || body || ' ' || date), lower(?)) > 0")
+            args.append(query)
+        if kind:
+            clauses.append("kind=?")
+            args.append(kind)
+        if unread:
+            clauses.append("unread=1")
+        if flagged:
+            clauses.append("flagged=1")
+        return self.db.execute("SELECT * FROM mail WHERE " + " AND ".join(clauses) + " ORDER BY id DESC", args).fetchall()
+
+    def unread_count(self, folder="Inbox"):
+        return self.db.execute("SELECT count(*) FROM mail WHERE folder=? AND unread=1", (folder,)).fetchone()[0]
+
+    def log(self, operation, result):
+        with self.db:
+            self.db.execute("INSERT INTO history(date,operation,result) VALUES (?,?,?)", (utc_stamp(), operation, result))
+            self.db.execute("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT 500)")
+
+    def history(self):
+        return self.db.execute("SELECT * FROM history ORDER BY id DESC").fetchall()
+
+    def records(self, table):
+        if table not in ("contacts", "templates", "profiles"):
+            raise ValueError("Unknown table")
+        return self.db.execute(f"SELECT * FROM {table} ORDER BY name").fetchall()
+
+    def save_record(self, table, **fields):
+        allowed = {"contacts": {"name", "address", "notes"}, "templates": {"name", "body"},
+                   "profiles": {"name", "config"}}
+        if table not in allowed or not fields.keys() <= allowed[table]:
+            raise ValueError("Unknown record")
+        with self.db:
+            keys = list(fields)
+            self.db.execute(f"INSERT OR REPLACE INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
+                            list(fields.values()))
+
+    def remove_record(self, table, name):
+        if table not in ("contacts", "templates", "profiles"):
+            raise ValueError("Unknown table")
+        with self.db:
+            self.db.execute(f"DELETE FROM {table} WHERE name=?", (name,))
+
+    def archive_before(self, cutoff):
+        with self.db:
+            cur = self.db.execute("UPDATE mail SET previous_folder=folder, folder='Archive' WHERE folder IN ('Inbox','Sent') AND stored_at < ?", (cutoff,))
+        return cur.rowcount
+
+    def empty_trash(self):
+        with self.db:
+            self.db.execute("DELETE FROM attachments WHERE mail_id IN (SELECT id FROM mail WHERE folder='Trash')")
+            cur = self.db.execute("DELETE FROM mail WHERE folder='Trash'")
+        return cur.rowcount
+
+    def import_white_pages(self, records, update_routes=False, update_details=False):
+        from .whitepages import contact_address
+        existing = {r["address"].split("@", 1)[0].upper(): r for r in self.records("contacts")}
+        added = updated = skipped = 0
+        with self.db:
+            for record in records:
+                call = record["call"].upper()
+                address = contact_address(record)
+                old = existing.get(call)
+                notes = " · ".join(x for x in (record["postal"], record["qth"]) if x)
+                if old:
+                    changes = {}
+                    if update_routes and record["home"] and old["address"].upper() != address.upper():
+                        changes["address"] = address
+                    if update_details:
+                        if old["name"] != (record["name"] or call):
+                            changes["name"] = record["name"] or call
+                        if old["notes"] != notes:
+                            changes["notes"] = notes
+                    if changes:
+                        self.db.execute(f"UPDATE contacts SET {','.join(k+'=?' for k in changes)} WHERE id=?",
+                                        [*changes.values(), old["id"]])
+                        existing[call] = self.db.execute("SELECT * FROM contacts WHERE id=?", (old["id"],)).fetchone()
+                        updated += 1
+                    else:
+                        skipped += 1
+                    continue
+                cur = self.db.execute("INSERT INTO contacts(name,address,notes) VALUES (?,?,?)",
+                                      (record["name"] or call, address, notes))
+                existing[call] = self.db.execute("SELECT * FROM contacts WHERE id=?", (cur.lastrowid,)).fetchone()
+                added += 1
+        return added, updated, skipped
