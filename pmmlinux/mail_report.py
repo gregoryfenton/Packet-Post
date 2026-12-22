@@ -12,22 +12,34 @@ class MailReport:
     skipped: int = 0
     errors: list = field(default_factory=list)
 
+    def to_dict(self):
+        return {**vars(self), "outgoing": sorted(self.outgoing), "deferred": sorted(self.deferred)}
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**{**data, "outgoing": set(data.get("outgoing", [])), "deferred": set(data.get("deferred", []))})
+
     def summary(self, get_message):
-        sent = queued = unconfirmed = 0
+        sent = queued = unconfirmed = sending = deferred = 0
         for mail_id in self.outgoing:
             row = get_message(mail_id)
             if not row:
                 continue
             if row["folder"] == "Sent":
                 sent += 1
-            elif row["state"] == "Unconfirmed" or row["state"] == "Sending":
+            elif row["state"] == "Unconfirmed":
                 unconfirmed += 1
-            elif row["state"] == "Queued" and mail_id not in self.deferred:
-                queued += 1
+            elif row["state"] == "Sending":
+                sending += 1
+            elif row["state"] == "Queued" and row["folder"] == "Outbox":
+                if mail_id in self.deferred:
+                    deferred += 1
+                else:
+                    queued += 1
         lines = [f"Sent: {sent}", f"Received via terminal: {self.text_received}",
                  f"Received via B2F: {self.b2f_received}", f"Received via POP3: {self.attachment_received}",
-                 f"Skipped existing: {self.skipped}", f"Deferred: {len(self.deferred)}",
-                 f"Still queued: {queued}", f"Unconfirmed: {unconfirmed}"]
+                 f"Skipped existing: {self.skipped}", f"Deferred: {deferred}",
+                 f"Still queued: {queued}", f"Sending: {sending}", f"Unconfirmed: {unconfirmed}"]
         if self.errors:
             lines.extend(["", "Problems", *self.errors])
         return "\n".join(lines)

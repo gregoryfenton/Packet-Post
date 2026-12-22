@@ -2,7 +2,7 @@
 import re
 
 DEFAULT_WP_PATTERN = (
-    r"^\s*(?P<call>[A-Z0-9][A-Z0-9-]{1,15}) {2}"
+    r"^\s*(?P<call>[A-Z0-9][A-Z0-9-]{1,15}) {1,2}"
     r"(?P<home>\S*) (?P<name>\S*) (?P<postal>\S*) (?P<qth>.*)$"
 )
 DEFAULT_WP_COMMANDS = {"Callsign": "I {query}", "Home BBS": "I@ {query}", "ZIP/postcode": "IZ {query}"}
@@ -48,8 +48,6 @@ def parse_white_pages(text, pattern=DEFAULT_WP_PATTERN):
         call, home, name, postal, qth = (match.group(k) or "" for k in ("call", "home", "name", "postal", "qth"))
         call, home, name, postal, qth = (v.strip() for v in (call, home, name, postal, qth))
         if not re.fullmatch(r"[A-Z0-9][A-Z0-9-]{1,15}", call, re.I):
-            continue
-        if not any(c.isdigit() for c in call):
             continue
         if home not in ("", "?", "-") and not re.fullmatch(r"[A-Z0-9][A-Z0-9.#-]*", home, re.I):
             continue

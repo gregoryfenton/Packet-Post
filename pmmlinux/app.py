@@ -5,6 +5,7 @@ from datetime import datetime
 import queue
 import re
 import secrets
+import sqlite3
 import string
 import threading
 import time
@@ -863,10 +864,16 @@ class App(FeatureMixin):
             return
         if error:
             report.errors.append(str(error))
+        self.store.save_mail_report(report.to_dict())
         self.store.log("Mail summary", report.summary(self.store.get))
         self.mail_report = None
 
     def show_mail_summary(self):
+        saved = self.store.latest_mail_report()
+        if saved:
+            date, details = saved
+            self.text_window("Last mail summary", f"{date}\n\n{MailReport.from_dict(details).summary(self.store.get)}", printable=False)
+            return
         entry = next((r for r in self.store.history() if r["operation"] == "Mail summary"), None)
         self.text_window("Last mail summary", f"{entry['date']}\n\n{entry['result']}" if entry else "No mail operations recorded yet.", printable=False)
 
@@ -908,7 +915,7 @@ class App(FeatureMixin):
     def import_b2f_messages(self, node, messages):
         received = 0
         for m in messages:
-            existing = self.store.find_bid(node, m["mid"])
+            existing = self.store.find_b2f_bid(node, m["mid"])
             if existing:
                 # A terminal download may contain only LinBPQ's attachment notice.
                 self.store.update(existing["id"], body=m["body"], b2f_complete=1)
@@ -950,17 +957,32 @@ class App(FeatureMixin):
     def recover_b2f(self):
         root = self.store.path.parent / "b2f-recovery"
         for directory, meta, journal in b2f.recovery_entries(root):
-            self.import_b2f_messages(meta["node"], journal.get("inbound", []))
-            for item in meta.get("outgoing", []):
-                row = self.store.get(item["id"])
-                if not row or row["bid"] != item["mid"] or row["state"] not in ("Sending", "Unconfirmed"):
-                    continue
-                status = journal.get("status", {}).get(item["mid"], "unknown")
-                if status == "sent":
-                    self.store.update(row["id"], folder="Sent", state="Sent", date=stamp())
-                elif status in ("not_sent", "deferred"):
-                    self.store.update(row["id"], state="Queued")
-            b2f.remove_recovery(directory)
+            try:
+                pending = []
+                problems = []
+                for item in meta["outgoing"]:
+                    row = self.store.get(item["id"])
+                    status = journal["status"].get(item["mid"])
+                    if not row or row["bid"] != item["mid"] or status not in ("sent", "not_sent", "deferred"):
+                        problems.append(f"Cannot reconcile {item['mid']}")
+                        continue
+                    if row["state"] in ("Sending", "Unconfirmed"):
+                        pending.append((row["id"], status))
+                    elif not ((status == "sent" and row["folder"] == "Sent") or
+                              (status != "sent" and row["folder"] == "Outbox" and row["state"] == "Queued")):
+                        problems.append(f"Unexpected state for {item['mid']}")
+                self.import_b2f_messages(meta["node"], journal["inbound"])
+                for mail_id, status in pending:
+                    if status == "sent":
+                        self.store.update(mail_id, folder="Sent", state="Sent", date=stamp())
+                    else:
+                        self.store.update(mail_id, state="Queued")
+                if problems:
+                    b2f.quarantine_recovery(directory, "\n".join(problems))
+                else:
+                    b2f.remove_recovery(directory)
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+                b2f.quarantine_recovery(directory, str(exc))
 
     def b2f_settings(self):
         win = tk.Toplevel(self.root)
@@ -997,6 +1019,9 @@ class App(FeatureMixin):
                     raise ValueError
             except ValueError:
                 messagebox.showerror("B2F settings", "Enter an FBB port between 1 and 65535.", parent=win)
+                return
+            if target and port == self.config.port:
+                messagebox.showerror("B2F settings", "The terminal and raw FBB ports must be different.", parent=win)
                 return
             for key, value in values.items():
                 setattr(self.config, key, value.get().strip())
@@ -1041,7 +1066,7 @@ class App(FeatureMixin):
         outgoing = []
         for row in rows:
             mid = row["bid"] or "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(12))
-            self.store.update(row["id"], state="Sending", bid=mid)
+            self.store.update(row["id"], state="Sending", bid=mid, node=node)
             outgoing.append(dict(mid=mid, sender=row["sender"] or cfg.callsign, recipient=row["recipient"],
                                  subject=row["subject"], body=row["body"], kind=row["kind"],
                                  files=[(f["name"], f["data"]) for f in self.store.attachments(row["id"])]))
@@ -1070,7 +1095,10 @@ class App(FeatureMixin):
             received = self.import_b2f_messages(node, result.get("inbound", []))
             self.mail_report.b2f_received += len(result.get("inbound", []))
             if result.get("recovery"):
-                b2f.remove_recovery(result["recovery"])
+                if any(statuses.get(item["mid"]) not in ("sent", "not_sent", "deferred") for item in outgoing):
+                    b2f.quarantine_recovery(result["recovery"], "Outgoing delivery remains unconfirmed")
+                else:
+                    b2f.remove_recovery(result["recovery"])
             self.refresh()
             problem = error or result.get("error", "")
             if problem or not all_sent:

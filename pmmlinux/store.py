@@ -1,6 +1,7 @@
 """Local mail and preferences, stored under the user's data directory."""
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -43,6 +44,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS attachments (id INTEGER PRIMARY KEY, mail_id INTEGER NOT NULL,
           name TEXT NOT NULL, data BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS pop_seen (node TEXT NOT NULL, uid TEXT NOT NULL, PRIMARY KEY(node,uid));
+        CREATE TABLE IF NOT EXISTS mail_reports (id INTEGER PRIMARY KEY, date TEXT NOT NULL, details TEXT NOT NULL);
         """)
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(mail)")}
         for name, definition in (("stored_at", "TEXT NOT NULL DEFAULT ''"),
@@ -83,11 +85,38 @@ class Store:
         source = Path(source).resolve()
         if source == self.path.resolve():
             raise ValueError("Choose a different backup file")
-        with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as backup:
-            tables = {r[0] for r in backup.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not {"mail", "settings", "attachments", "contacts"} <= tables or backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise ValueError("This is not a valid Packet Post backup")
-            backup.backup(self.db)
+        from dataclasses import fields
+        from .bpq import Config
+        required = {
+            "mail": {"id", "folder", "node", "number", "bid", "kind", "sender", "recipient",
+                     "subject", "body", "date", "unread", "state", "previous_folder"},
+            "settings": {"key", "value"}, "attachments": {"id", "mail_id", "name", "data"},
+            "contacts": {"id", "name", "address", "notes"}, "templates": {"id", "name", "body"},
+            "profiles": {"name", "config"}, "history": {"id", "date", "operation", "result"},
+        }
+        with tempfile.TemporaryDirectory(prefix=".packet-post-restore-", dir=self.path.parent) as directory:
+            staged = Path(directory) / "mail.sqlite3"
+            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as backup:
+                if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("This is not a valid Packet Post backup")
+                for table, columns in required.items():
+                    actual = {r[1] for r in backup.execute(f"PRAGMA table_info({table})")}
+                    if not columns <= actual:
+                        raise ValueError(f"Backup has an unsupported {table} schema")
+                known = {f.name for f in fields(Config)}
+                for key, value in backup.execute("SELECT key,value FROM settings"):
+                    if key not in known:
+                        raise ValueError(f"Backup has an unsupported setting: {key}")
+                    json.loads(value)
+                with closing(sqlite3.connect(staged)) as target:
+                    backup.backup(target)
+            # Apply normal local migrations to the staged copy first.
+            candidate = Store(staged)
+            try:
+                candidate.settings()
+                candidate.db.backup(self.db)
+            finally:
+                candidate.close()
 
     def set_attachments(self, mail_id, files):
         with self.db:
@@ -97,6 +126,12 @@ class Store:
 
     def find_bid(self, node, bid):
         return self.db.execute("SELECT * FROM mail WHERE node=? AND bid=? AND folder IN ('Inbox','Trash','Archive') LIMIT 1",
+                               (node, bid)).fetchone()
+
+    def find_b2f_bid(self, node, bid):
+        return self.db.execute("""SELECT * FROM mail WHERE node=? AND bid=?
+            ORDER BY CASE WHEN folder IN ('Inbox','Trash','Archive') THEN 0
+                          WHEN folder='Sent' THEN 1 ELSE 2 END, id DESC LIMIT 1""",
                                (node, bid)).fetchone()
 
     def seen_pop(self, node):
@@ -184,20 +219,35 @@ class Store:
     def history(self):
         return self.db.execute("SELECT * FROM history ORDER BY id DESC").fetchall()
 
+    def save_mail_report(self, details):
+        with self.db:
+            self.db.execute("INSERT INTO mail_reports(date,details) VALUES (?,?)", (utc_stamp(), json.dumps(details)))
+            self.db.execute("DELETE FROM mail_reports WHERE id NOT IN (SELECT id FROM mail_reports ORDER BY id DESC LIMIT 500)")
+
+    def latest_mail_report(self):
+        row = self.db.execute("SELECT date,details FROM mail_reports ORDER BY id DESC LIMIT 1").fetchone()
+        return (row["date"], json.loads(row["details"])) if row else None
+
     def records(self, table):
         if table not in ("contacts", "templates", "profiles"):
             raise ValueError("Unknown table")
         return self.db.execute(f"SELECT * FROM {table} ORDER BY name").fetchall()
 
-    def save_record(self, table, **fields):
+    def save_record(self, table, original_name=None, **fields):
         allowed = {"contacts": {"name", "address", "notes"}, "templates": {"name", "body"},
                    "profiles": {"name", "config"}}
-        if table not in allowed or not fields.keys() <= allowed[table]:
+        if table not in allowed or not fields.keys() <= allowed[table] or "name" not in fields:
             raise ValueError("Unknown record")
         with self.db:
             keys = list(fields)
-            self.db.execute(f"INSERT OR REPLACE INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
-                            list(fields.values()))
+            if original_name is not None:
+                cur = self.db.execute(f"UPDATE {table} SET {','.join(k+'=?' for k in keys)} WHERE name=?",
+                                      [*fields.values(), original_name])
+                if not cur.rowcount:
+                    raise ValueError("The record no longer exists")
+            else:
+                self.db.execute(f"INSERT INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
+                                list(fields.values()))
 
     def remove_record(self, table, name):
         if table not in ("contacts", "templates", "profiles"):

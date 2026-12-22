@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 
 from .bpq import BpqError, Session
 from . import consolelog
@@ -36,17 +37,43 @@ def recovery_entries(root):
         return []
     entries = []
     for directory in root.iterdir():
-        if not directory.is_dir():
+        if not directory.is_dir() or not directory.name.startswith("exchange-"):
             continue
         try:
             with (directory / "lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if (directory / "journal.json").exists():
+                try:
                     meta = json.loads((directory / "meta.json").read_text())
-                    entries.append((directory, meta, read_journal(directory / "journal.json")))
-        except (OSError, ValueError, KeyError):
+                    if not isinstance(meta, dict) or not isinstance(meta.get("node"), str) or not meta["node"].strip():
+                        raise ValueError("Missing recovery node")
+                    if not isinstance(meta.get("outgoing"), list) or not all(
+                        isinstance(item, dict) and type(item.get("id")) is int and item["id"] > 0
+                        and isinstance(item.get("mid"), str) and item["mid"] for item in meta["outgoing"]
+                    ):
+                        raise ValueError("Invalid outgoing recovery entries")
+                    journal = read_journal(directory / "journal.json")
+                    if not isinstance(journal.get("status"), dict) or not isinstance(journal.get("inbound"), list):
+                        raise ValueError("Invalid recovery journal")
+                    for message in journal["inbound"]:
+                        if not all(isinstance(message.get(k), str) for k in
+                                   ("mid", "kind", "sender", "recipient", "subject", "body", "date")) or not message["mid"]:
+                            raise ValueError("Invalid incoming recovery message")
+                    entries.append((directory, meta, journal))
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    quarantine_recovery(directory, str(exc))
+        except (OSError, BlockingIOError):
             continue
     return entries
+
+
+def quarantine_recovery(directory, reason):
+    directory = Path(directory)
+    quarantine = directory.parent / "quarantine"
+    quarantine.mkdir(exist_ok=True)
+    destination = quarantine / (directory.name + "-" + uuid.uuid4().hex)
+    directory.rename(destination)
+    (destination / "reason.txt").write_text(reason + "\n")
+    return destination
 
 
 def remove_recovery(directory):

@@ -91,7 +91,7 @@ You can then run `python3 -m pmmlinux` as usual. The optional `./install-desktop
 If you have a package built for your computer’s architecture, install it from its directory.
 
 ```bash
-sudo apt install ./packet-post_1.0.0rc1_amd64.deb
+sudo apt install ./packet-post_1.0.0rc2_amd64.deb
 ```
 
 The package includes the B2F helper and desktop launcher. If building the package yourself, run `./build-deb.sh` from the source checkout. The result is placed in `dist/`.

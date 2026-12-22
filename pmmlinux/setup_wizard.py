@@ -73,6 +73,8 @@ class SetupWizard(simpledialog.Dialog):
                 raise ValueError("Enter a valid BBS callsign.")
             if self.page and self.auto.get() and not values["b2f_target"]:
                 raise ValueError("Enter a BBS callsign for automatic B2F reception.")
+            if self.page and values["b2f_target"] and values["port"] == values["b2f_port"]:
+                raise ValueError("The terminal and raw FBB ports must be different.")
         except ValueError as exc:
             messagebox.showerror("Setup", str(exc) or "Enter valid port numbers.", parent=self)
             return

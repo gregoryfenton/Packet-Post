@@ -487,9 +487,11 @@ Press Escape to cancel a dialog. Press F1 to open this guide.""", printable=Fals
                 return
             result = FieldsDialog(win, title, fields, initial).result
             if result and result.get("name") and (table != "contacts" or result.get("address")):
-                if initial:
-                    self.store.remove_record(table, initial["name"])
-                self.store.save_record(table, **result)
+                try:
+                    self.store.save_record(table, original_name=initial.get("name"), **result)
+                except (ValueError, sqlite3.IntegrityError) as exc:
+                    messagebox.showerror(title, str(exc), parent=win)
+                    return
                 refresh()
         def remove():
             if tree.selection():
@@ -609,7 +611,8 @@ Press Escape to cancel a dialog. Press F1 to open this guide.""", printable=Fals
             values = asdict(self.config)
             if not values["remember_password"]:
                 values["password"] = ""
-            self.store.save_record("profiles", name=name, config=json.dumps(values))
+            existing = any(r["name"] == name for r in self.store.records("profiles"))
+            self.store.save_record("profiles", original_name=name if existing else None, name=name, config=json.dumps(values))
             refresh()
         def load():
             if self.busy:

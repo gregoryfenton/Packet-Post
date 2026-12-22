@@ -1,6 +1,6 @@
 # Packet Post
 
-**Release candidate 1.0.0rc1** · Linux desktop packet mail for LinBPQ.
+**Release candidate 1.0.0rc2** · Linux desktop packet mail for LinBPQ.
 
 **[Detailed setup guide](docs/SETUP.md)** covers the LinBPQ configuration, client setup, testing and troubleshooting.
 
@@ -12,7 +12,7 @@ The screenshot uses a temporary example mailbox.
 
 ## Quick start
 
-1. Install the Debian/Ubuntu package with `sudo apt install ./packet-post_1.0.0rc1_amd64.deb`, using the filename for your architecture, or run `./run.sh` from this checkout.
+1. Install the Debian/Ubuntu package with `sudo apt install ./packet-post_1.0.0rc2_amd64.deb`, using the filename for your architecture, or run `./run.sh` from this checkout.
 2. Complete the setup wizard with your node host, terminal port, callsign and login. For GB7ODZ the terminal and FBB ports are 8010 and 8011 respectively.
 3. Enter the remote BBS callsign and enable B2F reception if your BBS supports it. LinBPQ can mark messages forwarded or remove personal messages during B2F exchange.
 4. Select **Send / Receive**. Messages with attachments use the selected B2F or SMTP sending method. The **Files** column marks messages with locally available attachments.

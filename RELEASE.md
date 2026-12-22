@@ -19,3 +19,12 @@
 ## Comparison with Outpost PMM
 
 Packet Post provides a Linux desktop workflow for composing, reading, routing and organizing packet mail, with LinBPQ terminal and B2F attachment support. It includes White Pages import and packet forms. Outpost's Windows-specific integrations and other BBS dialects have not been validated as equivalent.
+
+## Local data locations
+
+Existing installations retain `~/.local/share/pmmlinux/mail.sqlite3` for mail
+and settings (or the corresponding `XDG_DATA_HOME` location). Console logs
+are stored under `~/.local/state/packet-post/` (or `XDG_STATE_HOME`).
+Incomplete B2F journals are retained in the database directory's
+`b2f-recovery/quarantine/` folder for manual inspection. Check the BBS
+before retrying an unconfirmed send.
