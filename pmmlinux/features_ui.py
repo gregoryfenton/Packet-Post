@@ -19,7 +19,7 @@ from .features import (export_mail, format_ics213, format_ics309, format_nts, im
                        nts_check, print_text, thread_subject)
 from .whitepages import (DEFAULT_WP_COMMANDS, DEFAULT_WP_PATTERN, WP_COMMAND_FIELDS,
                          parse_white_pages, validate_wp_settings, wp_command)
-
+from .sevenplus import build_image_preview, decode_7plus, find_group_for_row, group_bulletins
 
 class FieldsDialog(simpledialog.Dialog):
     def __init__(self, parent, title, fields, initial=None, check_field=None):
@@ -824,21 +824,153 @@ Press Escape to cancel a dialog. Press F1 to open this guide.""", printable=Fals
             except Exception as exc:
                 messagebox.showerror("Bulletins", str(exc))
                 return
+            groups = group_bulletins(rows)
+            row_by_num = {r["number"]: r for r in rows}
+
             win = tk.Toplevel(self.root)
             win.title("Bulletin browser")
+            win.geometry("820x500")
             win.bind("<Escape>", lambda _: win.destroy())
-            tree = ttk.Treeview(win, columns=("number", "from", "subject"), show="headings")
-            for col in ("number", "from", "subject"):
-                tree.heading(col, text=col.title())
+            tree = ttk.Treeview(
+                win,
+                columns=("number", "from", "part", "subject"),
+                show="headings",
+            )
+            for col, label, width in (
+                ("number", "Number", 80),
+                ("from", "From", 100),
+                ("part", "Parts", 110),
+                ("subject", "Subject", 480),
+            ):
+                tree.heading(col, text=label)
+                tree.column(col, width=width)
+            scroll = ttk.Scrollbar(win, orient="vertical", command=tree.yview)
+            tree.configure(yscrollcommand=scroll.set)
+            scroll.pack(side="right", fill="y")
             tree.pack(fill="both", expand=True)
+
             for r in rows:
-                tree.insert("", "end", values=(r["number"], r["sender"], r["subject"]))
+                grp = find_group_for_row(rows, r)
+                if grp:
+                    tag = "7+" if grp.is_sevenplus else "Multi"
+                    status = f"{tag} ({len(grp.parts)}/{grp.total})"
+                    if grp.missing:
+                        status += " !"
+                else:
+                    status = ""
+                tree.insert("", "end", values=(r["number"], r["sender"], status, r["subject"]))
+
             def read():
                 if tree.selection():
                     number = int(tree.item(tree.selection()[0], "values")[0])
                     self.read_remote(number)
-            ttk.Button(win, text="Read selected", command=read).pack(anchor="e", padx=8, pady=6)
+
+            def reassemble():
+                if not tree.selection():
+                    return
+                number = int(tree.item(tree.selection()[0], "values")[0])
+                selected_row = row_by_num.get(number)
+                if not selected_row:
+                    return
+                grp = find_group_for_row(rows, selected_row)
+                if not grp:
+                    messagebox.showinfo(
+                        "Reassemble 7+ / Multipart",
+                        "Selected bulletin does not look like part of a 7+ or multi-part series.",
+                        parent=win,
+                    )
+                    return
+                if grp.missing:
+                    missing_str = ", ".join(str(p) for p in grp.missing)
+                    if not messagebox.askyesno(
+                        "Incomplete series",
+                        f"{grp.filename} is missing part(s): {missing_str} of {grp.total}.\n\n"
+                        "Download and attempt reassembly anyway?",
+                        parent=win,
+                    ):
+                        return
+                if self.busy:
+                    return
+                if not self.config.callsign:
+                    self.settings()
+                    return
+
+                ordered_nums = [grp.parts[p]["number"] for p in sorted(grp.parts)]
+                cfg = Config(**asdict(self.config))
+
+                def work():
+                    fetched = []
+                    with self.connection.use(cfg) as session:
+                        for num in ordered_nums:
+                            fetched.append(session.read(num))
+                    bodies = [m["body"] for m in fetched]
+                    decoded_name, data, warnings = decode_7plus(bodies)
+                    final_name = grp.filename or decoded_name
+                    return fetched, final_name, data, warnings
+
+                def done(result, error):
+                    if error:
+                        messagebox.showerror("Reassemble 7+ / Multipart", error, parent=win)
+                        return
+                    fetched, final_name, data, warnings = result
+                    summary = f"Reassembled {final_name} ({len(data):,} bytes from {len(fetched)} part(s))."
+                    if warnings:
+                        summary += "\n\nWarnings:\n- " + "\n- ".join(warnings)
+
+                    dlg = tk.Toplevel(win)
+                    dlg.title(f"Reassembled: {final_name}")
+                    dlg.transient(win)
+                    dlg.bind("<Escape>", lambda _: dlg.destroy())
+                    ttk.Label(dlg, text=summary, padding=14, wraplength=480).pack(anchor="w")
+                    preview = build_image_preview(dlg, final_name, data)
+                    if preview is not None:
+                        preview.pack(padx=14, pady=(0, 10))
+                    btns = ttk.Frame(dlg, padding=(14, 0, 14, 14))
+                    btns.pack(fill="x")
+
+                    def save_disk():
+                        out_path = filedialog.asksaveasfilename(
+                            parent=dlg,
+                            initialfile=final_name,
+                            title="Save reassembled file",
+                        )
+                        if out_path:
+                            try:
+                                Path(out_path).write_bytes(data)
+                                self.status.set(f"Saved {Path(out_path).name}")
+                                dlg.destroy()
+                            except OSError as exc:
+                                messagebox.showerror("Save file", str(exc), parent=dlg)
+
+                    def save_archive():
+                        first = fetched[0]
+                        mail_id = self.store.add(
+                            folder="Archive",
+                            kind="B",
+                            sender=first["sender"],
+                            recipient=first["to"],
+                            subject=f"[Reassembled] {final_name}",
+                            body="\n\n".join(m["body"] for m in fetched),
+                            date=first["date"],
+                        )
+                        self.store.set_attachments(mail_id, [(final_name, data)])
+                        self.status.set(f"Saved {final_name} to Archive")
+                        dlg.destroy()
+
+                    ttk.Button(btns, text="Save file…", command=save_disk).pack(side="left", padx=(0, 6))
+                    ttk.Button(btns, text="Save to Archive", command=save_archive).pack(side="left")
+                    ttk.Button(btns, text="Close", command=dlg.destroy).pack(side="right")
+
+                self.run(work, done, f"Reassemble {grp.filename}")
+
+            tree.bind("<Double-1>", lambda _: read())
+            bar = ttk.Frame(win, padding=(8, 6))
+            bar.pack(fill="x")
+            ttk.Button(bar, text="Reassemble 7+ / Multipart…", command=reassemble).pack(side="left")
+            ttk.Button(bar, text="Read selected", command=read).pack(side="right")
+
         self.remote_command(self.config.bulletin_command, "Bulletin browser", show)
+
 
     def ics309(self):
         fields = [(n, False) for n in ("Incident", "Operational period", "Station", "Operator")]

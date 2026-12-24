@@ -19,6 +19,7 @@ from . import APP_NAME
 from .branding import configure_identity
 from . import consolelog
 from . import attachment_mail
+from .sevenplus import build_image_preview, encode_7plus
 from . import b2f
 from .features import thread_subject
 from .mail_report import MailReport
@@ -375,10 +376,26 @@ class App(FeatureMixin):
         files = self.store.attachments(self.current)
         win = tk.Toplevel(self.root)
         win.title("Message attachments")
-        listing = tk.Listbox(win, width=55, height=min(12, max(4, len(files))), exportselection=False)
-        listing.pack(fill="both", expand=True, padx=10, pady=10)
+        listing = tk.Listbox(win, width=55, height=min(8, max(3, len(files))), exportselection=False)
+        listing.pack(fill="x", padx=10, pady=(10, 6))
         for item in files:
             listing.insert("end", f"{item['name']} ({len(item['data'])} bytes)")
+        preview_box = ttk.Frame(win)
+        preview_box.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        def on_select(_=None):
+            for child in preview_box.winfo_children():
+                child.destroy()
+            sel = listing.curselection()
+            if not sel:
+                return
+            item = files[sel[0]]
+            pv = build_image_preview(preview_box, item["name"], item["data"])
+            if pv is not None:
+                pv.pack(pady=4)
+        listing.bind("<<ListboxSelect>>", on_select)
+        if files:
+            listing.selection_set(0)
+            on_select()
         def save_file():
             selection = listing.curselection()
             if not selection:
@@ -773,7 +790,32 @@ class App(FeatureMixin):
             self.folder_var.set(folder)
             self.change_folder()
             self.status.set("Draft saved" if draft else "Message queued")
+        def queue_7plus():
+            if len(files) != 1:
+                messagebox.showerror("Queue as 7+ parts", "Attach exactly one file to split and queue as 7PLUS messages.", parent=win)
+                return
+            to = dest.get().strip()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:@._/#-]{0,79}", to):
+                messagebox.showerror("Queue as 7+ parts", "Enter one BBS destination (e.g. PIC@WW or G0ABC).", parent=win)
+                return
+            fname, fdata = files[0]
+            try:
+                parts = encode_7plus(fname, fdata)
+            except ValueError as exc:
+                messagebox.showerror("Queue as 7+ parts", str(exc), parent=win)
+                return
+            if not self.confirm_action("Queue as 7+ parts", f"Split {fname} ({len(fdata):,} bytes) into {len(parts)} queued {types[typ.get()]} message(s) to {to}?", parent=win):
+                return
+            for subj, part_body in parts:
+                self.store.add(folder="Outbox", kind=types[typ.get()], recipient=to, subject=subj,
+                               body=part_body, sender=self.config.callsign, date=stamp(), state="Queued")
+            win.destroy()
+            self.folder_var.set("Outbox")
+            self.change_folder()
+            self.status.set(f"Queued {len(parts)} 7+ part(s) for {fname}")
+
         ttk.Button(actions, text="Save draft", command=lambda: save(True)).grid(row=0, column=0, sticky="w")
+        ttk.Button(actions, text="Queue as 7+ parts…", command=queue_7plus).grid(row=0, column=1, sticky="e", padx=(0, 8))
         ttk.Button(actions, text="Queue message", command=save).grid(row=0, column=2, padx=(0, 8))
         if self.config.show_send_now:
             ttk.Button(actions, text="Send now", command=lambda: save(send_now=True)).grid(row=0, column=3)

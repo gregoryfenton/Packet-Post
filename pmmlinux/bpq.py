@@ -159,7 +159,7 @@ class Terminal:
             else:
                 self.after_cr = False
                 out.append(b)
-        return self.decoder.decode(bytes(out))
+        return bytes(out).decode("latin-1")
 
     def line(self, line, private=False):
         if "\r" in line or "\n" in line:
@@ -167,7 +167,7 @@ class Terminal:
         if self.authenticated:
             self.trace("TX", "[message content omitted]" if private else line)
         self.sock.settimeout(self.timeout)
-        self.sock.sendall(line.encode("utf-8").replace(b"\xff", b"\xff\xff") + b"\r")
+        self.sock.sendall(line.encode("latin-1", errors="replace").replace(b"\xff", b"\xff\xff") + b"\r")
 
     def until(self, pattern, stage="BBS prompt"):
         regex = re.compile(pattern, re.I)
