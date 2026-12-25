@@ -1,13 +1,12 @@
 """Interactive LinBPQ BBS sessions over a TCP terminal connection."""
 import codecs
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import re
 import select
 import socket
 import sys
 import time
-from dataclasses import dataclass
 from .whitepages import DEFAULT_WP_PATTERN
 from . import consolelog
 
@@ -61,7 +60,7 @@ class Config:
     bbs_command: str = "BBS"
     node_prompt: str = r"(?:^|\n)(?:[A-Za-z0-9-]+:)?[A-Za-z0-9-]+[}>]\s*$"
     bbs_prompt: str = r"(?:^|\n)de [A-Za-z0-9-]+>\s*$"
-    login_prompt: str = r"(?:callsign|user(?:name)?)\s*:\s*$"
+    login_prompt: str = r"(?:callsign(?:/user)?|user(?:name)?)\s*:\s*$"
     password_prompt: str = r"password\s*:\s*$"
     title_prompt: str = r"Enter Title \(only\):\s*$"
     body_prompt: str = r"Enter Message Text[^\n]*\s*$"
@@ -79,8 +78,10 @@ class Config:
 
 def validate_dialogue(values):
     """Validate editable regular expressions and command templates."""
-    patterns = ("node_prompt", "bbs_prompt", "login_prompt", "password_prompt",
-                "title_prompt", "body_prompt", "page_prompt", "send_ack", "kill_ack")
+    patterns = (
+        "node_prompt", "bbs_prompt", "login_prompt", "password_prompt",
+        "title_prompt", "body_prompt", "page_prompt", "send_ack", "kill_ack",
+    )
     for key in patterns:
         if not values[key]:
             raise ValueError(f"{key} cannot be empty")
@@ -99,7 +100,8 @@ def validate_dialogue(values):
 
 
 class Terminal:
-    """Decode basic Telnet negotiation and normalize packet line endings."""
+    """Decode basic Telnet negotiation and normalise packet line endings."""
+
     def __init__(self, sock, timeout, debug=False, password=""):
         self.sock = sock
         self.timeout = timeout
@@ -107,7 +109,7 @@ class Terminal:
         self.verb = 0
         self.buffer = ""
         self.after_cr = False
-        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.decoder = codecs.getincrementaldecoder("latin-1")(errors="replace")
         self.debug = debug
         self.password = password
         self.authenticated = False
@@ -118,7 +120,6 @@ class Terminal:
             return
         if self.password:
             text = re.sub(re.escape(self.password), "[redacted]", text, flags=re.I)
-        # Keep control characters from the terminal stream out of the console.
         text = "".join(c if c in "\n\t" or c.isprintable() else "?" for c in text)
         for line in text.rstrip("\n").split("\n"):
             message = f"[PMM {direction}] {line}"
@@ -140,7 +141,6 @@ class Terminal:
                 else:
                     self.state = "data"
             elif self.state == "option":
-                # Decline options; the terminal works without negotiation.
                 if self.verb in (251, 253):
                     self.sock.sendall(bytes((255, 254 if self.verb == 251 else 252, b)))
                 self.state = "data"
@@ -159,7 +159,7 @@ class Terminal:
             else:
                 self.after_cr = False
                 out.append(b)
-        return bytes(out).decode("latin-1")
+        return self.decoder.decode(bytes(out))
 
     def line(self, line, private=False):
         if "\r" in line or "\n" in line:
@@ -167,14 +167,20 @@ class Terminal:
         if self.authenticated:
             self.trace("TX", "[message content omitted]" if private else line)
         self.sock.settimeout(self.timeout)
-        self.sock.sendall(line.encode("latin-1", errors="replace").replace(b"\xff", b"\xff\xff") + b"\r")
+        self.sock.sendall(
+            line.encode("latin-1", errors="replace").replace(b"\xff", b"\xff\xff") + b"\r"
+        )
 
-    def until(self, pattern, stage="BBS prompt"):
-        regex = re.compile(pattern, re.I)
+    def until(self, pattern, stage="BBS prompt", reject_pattern=None):
+        regex = re.compile(pattern, re.I | re.M)
+        reject_re = re.compile(reject_pattern, re.I | re.M) if reject_pattern else None
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
+            if reject_re and reject_re.search(self.buffer):
+                if self.authenticated or self.login_response:
+                    self.trace("login RX reject", self.buffer)
+                raise BpqError(f"Authentication rejected while waiting for {stage}")
             if regex.search(self.buffer):
-                # Allow a split prompt or trailing CRLF to arrive.
                 self.sock.settimeout(0.15)
                 try:
                     data = self.sock.recv(8192)
@@ -198,7 +204,7 @@ class Terminal:
             if len(self.buffer) > 8_000_000:
                 raise BpqError("BBS response exceeds 8 MB")
         if self.authenticated or self.login_response:
-            self.trace("login RX timeout" if self.login_response else "RX timeout", self.buffer)
+            self.trace("login RX timeout" if self.login_response else "RX timeout", f"[{stage}] {self.buffer}")
         raise BpqError(f"Timed out waiting for {stage}; check the connection settings")
 
 
@@ -218,8 +224,12 @@ class Session:
         try:
             self.sock = socket.create_connection((c.host, c.port), c.timeout)
             self.term = Terminal(self.sock, c.timeout, c.debug, c.password)
-            self.term.trace("session", "Logging in to FBB port (credentials hidden)" if self.fbb_login
-                            else "Waiting for login prompts (credentials hidden)")
+            self.term.trace(
+                "session",
+                "Logging in to FBB port (credentials hidden)"
+                if self.fbb_login
+                else "Waiting for login prompts (credentials hidden)",
+            )
             if not self.fbb_login:
                 try:
                     self.term.until(c.login_prompt, "login name prompt")
@@ -227,7 +237,6 @@ class Session:
                     self.term.trace("login RX timeout", self.term.buffer)
                     raise
             self.term.line(c.username or c.callsign)
-            # LinBPQ's raw FBB listener sends no login or password prompts.
             if self.fbb_login:
                 time.sleep(0.25)
             else:
@@ -236,19 +245,33 @@ class Session:
             self.term.login_response = True
             if c.via_node:
                 if self.fbb_login:
-                    # Raw FBB connections may remain silent at the node prompt.
                     time.sleep(0.25)
                 else:
                     self.term.trace("session", "Waiting for node prompt")
-                    self.term.until(r"(?:" + c.node_prompt + r"|(?:^|\n)Connected to[^\n]*\s*$)",
-                                    "node prompt or connection banner")
+                    banner = self.term.until(
+                        r"(?:" + c.node_prompt + r"|(?:^|\n)Connected to[^\n]*\s*$)",
+                        "node prompt or connection banner",
+                        reject_pattern=c.password_prompt,
+                    )
+                    if not re.search(c.node_prompt, banner, re.I | re.M):
+                        # LinBPQ prints "Connected to ... Telnet." and waits for a command.
+                        self.term.line(c.bbs_command)
+                        self.term.trace("session", "BBS command sent after banner; waiting for BBS prompt")
+                        welcome = self.term.until(c.bbs_prompt, "BBS prompt")
+                        self.welcome = welcome
+                        match = re.search(r"^de ([A-Za-z0-9-]+)>", welcome, re.I | re.M)
+                        self.bbs_name = match.group(1) if match else ""
+                        self.term.login_response = False
+                        self.term.authenticated = True
+                        self.term.trace("session", "BBS session ready")
+                        return self
                 self.term.line(c.bbs_command)
                 self.term.trace("session", "BBS command sent; waiting for BBS prompt")
             else:
                 self.term.trace("session", "Waiting for direct BBS prompt")
             welcome = self.term.until(c.bbs_prompt, "BBS prompt")
             self.welcome = welcome
-            match = re.search(r"\bde ([A-Za-z0-9-]+)>", welcome, re.I)
+            match = re.search(r"^de ([A-Za-z0-9-]+)>", welcome, re.I | re.M)
             self.bbs_name = match.group(1) if match else ""
             self.term.login_response = False
             self.term.authenticated = True
@@ -265,18 +288,26 @@ class Session:
 
     def command(self, command):
         self.term.line(command)
-        # BPQ paginates both listings and message bodies.
         result = ""
         while True:
-            part = self.term.until(r"(?:" + self.config.page_prompt + r"|" + self.config.bbs_prompt + r")")
+            part = self.term.until(
+                r"(?:" + self.config.page_prompt + r"|" + self.config.bbs_prompt + r")"
+            )
             result += part
-            if re.search(self.config.page_prompt, part, re.I):
+            if re.search(self.config.page_prompt, part, re.I | re.M):
                 self.term.line("")
             else:
                 return result
 
     def mine(self):
         return parse_list(self.command(self.config.list_command))
+
+    def bulletins(self):
+        cmd = (self.config.bulletin_command or "LB").strip()
+        return parse_list(self.command(cmd))
+
+    def traffic(self):
+        return parse_list(self.command("LT"))
 
     def read(self, number):
         result = self.command(self.config.read_command.format(number=int(number)))
@@ -285,44 +316,51 @@ class Session:
     def send(self, kind, to, subject, body):
         if kind not in ("P", "B", "T"):
             raise ValueError("Invalid message type")
-        if any(line.strip().casefold() == self.config.end_message.strip().casefold() or "\x1a" in line for line in body.splitlines()):
+        if any(
+            line.strip().casefold() == self.config.end_message.strip().casefold() or "\x1a" in line
+            for line in body.splitlines()
+        ):
             raise ValueError("Body contains a BBS end-of-message marker")
         self.term.line(self.config.send_command.format(kind=kind, to=to))
         self.term.until(self.config.title_prompt, "title prompt")
         self.term.line(subject, private=True)
         self.term.until(self.config.body_prompt, "message text prompt")
-        # LinBPQ can pass TCP bursts to the node as one packet. Allow each
-        # terminal line to be processed before sending the next one.
         for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
             self.term.line(line, private=True)
             time.sleep(0.25)
         self.term.line(self.config.end_message)
         result = self.term.until(self.config.bbs_prompt)
-        match = re.search(self.config.send_ack, result, re.I)
+        match = re.search(self.config.send_ack, result, re.I | re.M)
         if not match:
             raise BpqError("Send not confirmed by BBS; check the BBS before retrying")
         return int(match.group("number")), result
 
     def kill(self, number):
         result = self.command(self.config.kill_command.format(number=int(number)))
-        if not re.search(self.config.kill_ack.replace("{number}", str(int(number))), result, re.I):
+        if not re.search(self.config.kill_ack.replace("{number}", str(int(number))), result, re.I | re.M):
             raise BpqError("Deletion not confirmed by BBS")
 
 
 class Connection:
     """Reuse one authenticated session across sequential mail operations."""
+
     def __init__(self):
         self.session = None
         self.connected_at = 0
 
     def close(self):
         if self.session is not None:
-            self.session.__exit__(None, None, None)
-            self.session = None
+            try:
+                self.session.__exit__(None, None, None)
+            finally:
+                self.session = None
 
     @staticmethod
     def identity(config):
-        return (config.host, config.port, config.callsign, config.username, config.password, config.via_node, config.bbs_command)
+        return (
+            config.host, config.port, config.callsign, config.username,
+            config.password, config.via_node, config.bbs_command,
+        )
 
     def take(self, config):
         """Transfer an idle authenticated session to another mail transport."""
@@ -344,7 +382,9 @@ class Connection:
 
     @contextmanager
     def use(self, config):
-        if self.session is not None and (self.identity(self.session.config) != self.identity(config) or not self.alive()):
+        if self.session is not None and (
+            self.identity(self.session.config) != self.identity(config) or not self.alive()
+        ):
             self.close()
         if self.session is None:
             session = Session(replace(config))
@@ -359,14 +399,11 @@ class Connection:
         try:
             yield self.session
         except Exception:
-            # The last command may have reached the BBS. Never replay it here.
             self.close()
             raise
 
 
 def parse_list(text):
-    # BPQ ListMessage: number DD-Mmm TC size TO [@VIA] FROM title.
-    # Keep the padding after size so an empty TO column can be recognized.
     prefix = re.compile(r"^\s*(\d+)\s+(\d\d-[A-Za-z]{3})\s+([PBT])(\S)\s+(\d+) (.*)$")
     rows = []
     for line in text.splitlines():
@@ -388,15 +425,26 @@ def parse_list(text):
         if len(fields) != 2:
             raise BpqError(f"Unrecognized BBS listing row: {line}")
         sender, subject = fields
-        rows.append(dict(number=int(n), date=date, kind=kind, status=status,
-                         size=int(size), to=to, sender=sender, subject=subject))
+        rows.append(dict(
+            number=int(n), date=date, kind=kind, status=status,
+            size=int(size), to=to, sender=sender, subject=subject,
+        ))
     return rows
 
 
 def parse_message(text):
-    match = re.search(r"^From: (.*?)\nTo: (.*?)\nType/Status: (.*?)\nDate/Time: (.*?)\nBid: (.*?)\nTitle: (.*?)\n\n(.*?)\n*\[End of Message #\d+ from .*?\]", text, re.M | re.S)
+    match = re.search(
+        r"^From: (.*?)\nTo: (.*?)\nType/Status: (.*?)\nDate/Time: (.*?)\nBid: (.*?)\nTitle: (.*?)\n\n(.*?)\n*\[End of Message #\d+ from .*?\]",
+        text,
+        re.M | re.S,
+    )
     if not match:
         raise BpqError("Could not read message or BBS denied access")
     sender, to, status, date, bid, subject, body = match.groups()
-    return dict(sender=sender, to=to, kind=status[:1], status=status[1:2],
-                date=date, bid=bid, subject=subject, body=body)
+    kind = status[:1] if status else "P"
+    flag = status[1:2] if len(status) > 1 else ""
+    return dict(
+        sender=sender, to=to, kind=kind, status=flag,
+        date=date, bid=bid, subject=subject, body=body,
+    )
+

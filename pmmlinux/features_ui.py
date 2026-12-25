@@ -627,8 +627,11 @@ Press Escape to cancel a dialog. Press F1 to open this guide.""", printable=Fals
                 self.status.set(f"Profile loaded: {names.get()}")
                 win.destroy()
         def remove():
-            if self.confirm_action("Remove profile", f"Remove {names.get()}?", win):
-                self.store.remove_record("profiles", names.get())
+            target = names.get().strip()
+            if not target:
+                return
+            if self.confirm_action("Remove profile", f"Remove {target}?", win):
+                self.store.remove_record("profiles", target)
                 refresh()
         for label, fn in [("Save current as", save), ("Load profile", load), ("Remove", remove)]:
             ttk.Button(win, text=label, command=fn).pack(fill="x", padx=10, pady=3)

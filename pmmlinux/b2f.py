@@ -128,7 +128,10 @@ def exchange(config, messages, seen, on_start=lambda: None, recovery_root=None, 
                         message = f"[PMM B2F] {line}"
                         print(message, file=sys.stderr, flush=True)
                         consolelog.record(message)
-                data["error"] = data.get("error") or error
+                err = data.get("error") or error
+                if config.password and err:
+                    err = err.replace(config.password, "[redacted]")
+                data["error"] = err
                 if "Invalid Binary Message Format (Invalid Block Type)" in data["error"]:
                     data["error"] += (". The BBS rejected the binary transfer after accepting the proposal. "
                                       "Check whether the Telnet endpoint supports transparent FBB/B2F transfers. "

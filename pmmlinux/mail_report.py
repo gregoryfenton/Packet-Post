@@ -17,7 +17,11 @@ class MailReport:
 
     @classmethod
     def from_dict(cls, data):
-        return cls(**{**data, "outgoing": set(data.get("outgoing", [])), "deferred": set(data.get("deferred", []))})
+        known = {f.name for f in cls.__dataclass_fields__.values()}
+        clean = {k: v for k, v in data.items() if k in known}
+        clean["outgoing"] = set(clean.get("outgoing", []))
+        clean["deferred"] = set(clean.get("deferred", []))
+        return cls(**clean)
 
     def summary(self, get_message):
         sent = queued = unconfirmed = sending = deferred = 0

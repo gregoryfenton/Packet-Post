@@ -81,7 +81,11 @@ def fetch_mail(config, seen):
             if uid in seen:
                 continue
             listing = client.list(int(number))
-            if int(listing.split()[-1]) > config.attachment_limit_mb * 1024 * 1024 * 2 + 65536:
+            raw_listing = listing[1] if isinstance(listing, tuple) else listing
+            if isinstance(raw_listing, (list, tuple)):
+                raw_listing = raw_listing[0] if raw_listing else b""
+            parts = raw_listing.decode("ascii", "replace").split()
+            if parts and int(parts[-1]) > config.attachment_limit_mb * 1024 * 1024 * 2 + 65536:
                 raise ValueError(f"POP3 message {number} exceeds the attachment size limit")
             _, lines, _ = client.retr(int(number))
             parsed = parse_mail(b"\r\n".join(lines) + b"\r\n")

@@ -42,7 +42,7 @@ def parse_white_pages(text, pattern=DEFAULT_WP_PATTERN):
         # LinBPQ prints "%s  %s %s %s %s": two spaces after the
         # callsign, then one separator per field. Collapsing spaces loses
         # empty fields and shifts the free-text QTH into the wrong column.
-        match = regex.fullmatch(line)
+        match = regex.fullmatch(line.rstrip())
         if not match:
             continue
         call, home, name, postal, qth = (match.group(k) or "" for k in ("call", "home", "name", "postal", "qth"))

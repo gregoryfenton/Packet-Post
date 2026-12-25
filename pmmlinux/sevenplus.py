@@ -163,20 +163,7 @@ def decode_7plus(bodies):
         if "\ufffd" in raw_line:
             had_replacement = True
 
-        # Rejoin lines split by an embedded 0x0D byte inside a 69-byte 7PLUS frame
-        if pending:
-            candidate = pending + "\r" + raw_line
-            if len(candidate) >= 69:
-                line = candidate
-                pending = ""
-            else:
-                pending = candidate
-                continue
-        elif len(raw_line) < 69:
-            pending = raw_line
-            continue
-        else:
-            line = raw_line
+        line = raw_line
 
         chunk = _decode_7plus_line(line)
         if chunk is not None:
@@ -270,8 +257,9 @@ def encode_7plus(filename: str, data: bytes, lines_per_part: int = 54) -> list[t
         body_lines = [f"{clean_name} {p_idx} of {total_parts}", "", header.decode("latin-1")]
         for l_idx, c62 in enumerate(group):
             body_lines.append(encode_7plus_line(c62, l_idx).decode("latin-1"))
+        stem = clean_name.rsplit(".", 1)[0] if "." in clean_name else clean_name
         footer = (
-            f" stop_7+. ({clean_name.rsplit(".", 1)[0]}.P{p_idx:02d}/{total_parts:02d})"
+            f" stop_7+. ({stem}.P{p_idx:02d}/{total_parts:02d})"
         ).ljust(62).encode("latin-1") + b"\xb0\xb1\xb2\xdb\x21\x21\x21"
         body_lines.append(footer.decode("latin-1"))
         subject = f"7+ {clean_name} {p_idx}/{total_parts}"
