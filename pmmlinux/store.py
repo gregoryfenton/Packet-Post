@@ -1,11 +1,16 @@
 """Local mail and preferences, stored under the user's data directory."""
 import json
 import os
+import re
 from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
 from datetime import datetime, timezone
+
+
+_REPLY_PREFIX_RE = re.compile(r"^(?:(?:re|fwd?|aw|sv)\s*:\s*)+", re.IGNORECASE)
+_IN_REPLY_TO_RE = re.compile(r"^(?:in-reply-to|parent-bid)\s*:\s*([A-Za-z0-9_-]+)\s*$", re.IGNORECASE | re.MULTILINE)
 
 
 def utc_stamp():
@@ -17,12 +22,40 @@ def data_path():
     return root / "pmmlinux" / "mail.sqlite3"
 
 
+def normalize_subject(subject):
+    text = (subject or "").strip()
+    while True:
+        cleaned = _REPLY_PREFIX_RE.sub("", text).strip()
+        if cleaned == text:
+            break
+        text = cleaned
+    return re.sub(r"\s+", " ", text).casefold()
+
+
+def _call_only(address):
+    addr = (address or "").strip().upper()
+    return addr.split("@", 1)[0].split(".", 1)[0]
+
+
+def extract_parent_bid(body, subject=""):
+    if body:
+        match = _IN_REPLY_TO_RE.search(body)
+        if match:
+            return match.group(1).strip().upper()
+    return ""
+
+
 class Store:
     def __init__(self, path=None):
         self.path = Path(path or data_path())
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys = ON")
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS mail (
           id INTEGER PRIMARY KEY, folder TEXT NOT NULL, node TEXT NOT NULL DEFAULT '',
@@ -50,12 +83,17 @@ class Store:
         for name, definition in (("stored_at", "TEXT NOT NULL DEFAULT ''"),
                                  ("b2f_complete", "INTEGER NOT NULL DEFAULT 0"),
                                  ("priority", "INTEGER NOT NULL DEFAULT 0"),
-                                 ("flagged", "INTEGER NOT NULL DEFAULT 0")):
+                                 ("flagged", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("parent_bid", "TEXT NOT NULL DEFAULT ''"),
+                                 ("raw_body", "BLOB"),
+                                 ("thread_id", "TEXT NOT NULL DEFAULT ''")):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE mail ADD COLUMN {name} {definition}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS mail_thread_idx ON mail(thread_id, id)")
         self.db.execute("UPDATE mail SET stored_at=? WHERE stored_at=''", (utc_stamp(),))
         # An interrupted send may already have reached the BBS.
         self.db.execute("UPDATE mail SET state='Unconfirmed' WHERE state='Sending'")
+        self.rebuild_threads()
         self.db.commit()
 
     def close(self):
@@ -129,10 +167,97 @@ class Store:
                                (node, bid)).fetchone()
 
     def find_b2f_bid(self, node, bid):
-        return self.db.execute("""SELECT * FROM mail WHERE node=? AND bid=?
-            ORDER BY CASE WHEN folder IN ('Inbox','Trash','Archive') THEN 0
-                          WHEN folder='Sent' THEN 1 ELSE 2 END, id DESC LIMIT 1""",
-                               (node, bid)).fetchone()
+        return self.db.execute(
+            """SELECT * FROM mail
+               WHERE lower(node)=lower(?) AND lower(bid)=lower(?) AND bid<>''
+                 AND (folder='Inbox'
+                      OR (folder IN ('Trash','Archive')
+                          AND COALESCE(previous_folder,'')<>'Sent'))
+               ORDER BY CASE WHEN folder='Inbox' THEN 0 ELSE 1 END,
+                        id DESC
+               LIMIT 1""",
+            (node, bid),
+        ).fetchone()
+
+    def find_any_bid(self, bid):
+        bid_clean = (bid or "").strip()
+        if not bid_clean:
+            return None
+        return self.db.execute(
+            "SELECT * FROM mail WHERE lower(bid)=lower(?) ORDER BY id ASC LIMIT 1",
+            (bid_clean,),
+        ).fetchone()
+
+    def _resolve_thread_id(self, row_dict):
+        parent_bid = (row_dict.get("parent_bid") or "").strip().upper()
+        if not parent_bid:
+            parent_bid = extract_parent_bid(row_dict.get("body", ""), row_dict.get("subject", ""))
+        if parent_bid:
+            parent = self.find_any_bid(parent_bid)
+            if parent and parent["thread_id"]:
+                return parent["thread_id"], parent_bid
+
+        bid = (row_dict.get("bid") or "").strip().upper()
+        norm_subj = normalize_subject(row_dict.get("subject", ""))
+        participants = {
+            x for x in (_call_only(row_dict.get("sender")), _call_only(row_dict.get("recipient"))) if x
+        }
+        has_reply_prefix = bool(_REPLY_PREFIX_RE.match((row_dict.get("subject") or "").strip()))
+
+        if norm_subj and (has_reply_prefix or bid):
+            candidates = self.db.execute(
+                "SELECT id, bid, sender, recipient, subject, thread_id FROM mail WHERE thread_id<>'' ORDER BY id ASC"
+            ).fetchall()
+            for cand in candidates:
+                if normalize_subject(cand["subject"]) != norm_subj:
+                    continue
+                cand_parts = {
+                    x for x in (_call_only(cand["sender"]), _call_only(cand["recipient"])) if x
+                }
+                if participants and cand_parts and (participants & cand_parts):
+                    return cand["thread_id"], parent_bid or (cand["bid"] or "").upper()
+
+        if bid:
+            return f"bid:{bid}", parent_bid
+        return f"msg:{row_dict['id']}", parent_bid
+
+    def rebuild_threads(self):
+        rows = self.db.execute(
+            """SELECT id, node, bid, sender, recipient, subject, body, parent_bid, thread_id
+               FROM mail ORDER BY id ASC"""
+        ).fetchall()
+        updates = []
+        for row in rows:
+            if row["thread_id"]:
+                continue
+            row_dict = dict(row)
+            thread_id, parent_bid = self._resolve_thread_id(row_dict)
+            updates.append((thread_id, parent_bid or (row["parent_bid"] or ""), row["id"]))
+        if updates:
+            with self.db:
+                self.db.executemany(
+                    "UPDATE mail SET thread_id=?, parent_bid=? WHERE id=?",
+                    updates,
+                )
+
+    def thread_messages(self, thread_id):
+        if not thread_id:
+            return []
+        return self.db.execute(
+            "SELECT * FROM mail WHERE thread_id=? ORDER BY id ASC",
+            (thread_id,),
+        ).fetchall()
+
+    def thread_summaries(self, folder, query="", kind="", unread=False, flagged=False):
+        rows = self.search(folder, query=query, kind=kind, unread=unread, flagged=flagged)
+        counts = {}
+        thread_ids = {r["thread_id"] for r in rows if r["thread_id"]}
+        for tid in thread_ids:
+            counts[tid] = self.db.execute(
+                "SELECT count(*) FROM mail WHERE thread_id=?",
+                (tid,),
+            ).fetchone()[0]
+        return [(r, counts.get(r["thread_id"], 1)) for r in rows]
 
     def seen_pop(self, node):
         return {r[0] for r in self.db.execute("SELECT uid FROM pop_seen WHERE node=?", (node,))}
@@ -172,12 +297,46 @@ class Store:
         with self.db:
             cur = self.db.execute(f"INSERT INTO mail ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
                                   [fields[k] for k in keys])
-        return cur.lastrowid
+            mail_id = cur.lastrowid
+            row = self.db.execute(
+                "SELECT id, node, bid, sender, recipient, subject, body, parent_bid, thread_id FROM mail WHERE id=?",
+                (mail_id,),
+            ).fetchone()
+            thread_id, parent_bid = self._resolve_thread_id(dict(row))
+            self.db.execute(
+                "UPDATE mail SET thread_id=?, parent_bid=? WHERE id=?",
+                (thread_id, parent_bid or (row["parent_bid"] or ""), mail_id),
+            )
+        return mail_id
+
+
+    def set_raw_body(self, mail_id, raw_bytes):
+        if raw_bytes is None:
+            return
+        try:
+            self.db.execute(
+                "UPDATE mail SET raw_body = ? WHERE id = ?",
+                (sqlite3.Binary(bytes(raw_bytes)), int(mail_id)),
+            )
+            self.db.commit()
+        except Exception as exc:
+            print(f"[store] Failed to set raw_body for mail_id={mail_id}: {exc}")
 
     def update(self, id, **fields):
         with self.db:
             self.db.execute(f"UPDATE mail SET {','.join(k+'=?' for k in fields)} WHERE id=?",
                             [*fields.values(), id])
+            if any(k in fields for k in ("subject", "body", "bid", "parent_bid", "sender", "recipient")):
+                row = self.db.execute(
+                    "SELECT id, node, bid, sender, recipient, subject, body, parent_bid FROM mail WHERE id=?",
+                    (id,),
+                ).fetchone()
+                if row:
+                    thread_id, parent_bid = self._resolve_thread_id(dict(row))
+                    self.db.execute(
+                        "UPDATE mail SET thread_id=?, parent_bid=? WHERE id=?",
+                        (thread_id, parent_bid or (row["parent_bid"] or ""), id),
+                    )
 
     def known(self, node, number):
         return self.db.execute("SELECT * FROM mail WHERE node=? AND number=? AND folder IN ('Inbox','Trash') ORDER BY id DESC LIMIT 1",
@@ -185,12 +344,14 @@ class Store:
 
     def trash(self, id):
         row = self.get(id)
-        if row["folder"] == "Trash":
+        if not row or row["folder"] == "Trash":
             return
         self.update(id, folder="Trash", previous_folder=row["folder"])
 
     def restore(self, id):
         row = self.get(id)
+        if not row:
+            return
         if row["folder"] in ("Trash", "Archive"):
             self.update(id, folder=row["previous_folder"] or "Inbox", previous_folder="")
 
@@ -298,3 +459,4 @@ class Store:
                 existing[call] = self.db.execute("SELECT * FROM contacts WHERE id=?", (cur.lastrowid,)).fetchone()
                 added += 1
         return added, updated, skipped
+

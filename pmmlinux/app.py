@@ -19,7 +19,7 @@ from . import APP_NAME
 from .branding import configure_identity
 from . import consolelog
 from . import attachment_mail
-from .sevenplus import build_image_preview, encode_7plus
+from .sevenplus import (build_image_preview, decode_7plus, encode_7plus, find_group_for_row, group_bulletins, parse_part_info)
 from . import b2f
 from .features import thread_subject
 from .mail_report import MailReport
@@ -110,6 +110,48 @@ def validate_message(kind, to, subject, body, end_message="/EX"):
         raise ValueError(f"Enter a body without a {end_message} or Ctrl-Z terminator")
 
 
+def _row_field(row, key, default=""):
+    if row is None:
+        return default
+    try:
+        val = row[key]
+        return default if val is None else val
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def _body_for_display(row, use_cp437=True):
+    raw = _row_field(row, "raw_body", None)
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(raw)
+        if use_cp437:
+            return raw_bytes.decode("cp437", errors="replace")
+        return raw_bytes.decode("utf-8", errors="replace")
+    return _row_field(row, "body", "") or ""
+
+
+def _safe_temp_filename(name):
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", Path(name or "attachment.bin").name)
+    return cleaned or "attachment.bin"
+
+
+def _decode_7plus_rows(rows):
+    """Decode 7PLUS parts from ordered mail rows using sevenplus.decode_7plus()."""
+    bodies = []
+    for r in rows:
+        raw = _row_field(r, "raw_body", None)
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            bodies.append(bytes(raw).decode("latin-1", errors="replace"))
+        else:
+            bodies.append(_row_field(r, "body", "") or "")
+    filename, data, warnings = decode_7plus(bodies)
+    return filename, data, list(warnings)
+
+
+def _kind_label(kind):
+    return {"P": "Private", "B": "Bulletin", "T": "Traffic"}.get((kind or "P").upper(), kind or "P")
+
+
 class ExitOutboxDialog(simpledialog.Dialog):
     def __init__(self, parent, queued, other):
         self.queued, self.other = queued, other
@@ -144,6 +186,10 @@ class App(FeatureMixin):
                          ("bbs_prompt", r"(?:^|\n)[^\n]*>\s*$")):
             if settings.get(key) == old:
                 settings[key] = getattr(Config(), key)
+        valid_keys = set(Config.__dataclass_fields__)
+        stale_keys = [k for k in settings if k not in valid_keys]
+        for k in stale_keys:
+            settings.pop(k, None)
         self.config = Config(**settings)
         self.recover_b2f()
         self.connection = Connection()
@@ -154,6 +200,20 @@ class App(FeatureMixin):
         self.closing = False
         self.folder = "Inbox"
         self.current = None
+        self.use_cp437_font = True
+        self.cp437_font_family = self._detect_cp437_font()
+        self.sort_col = "id"
+        self.sort_desc = True
+        self._col_labels = {
+            "#0": "Thread",
+            "kind": "Type",
+            "from": "From",
+            "to": "To",
+            "subject": "Subject",
+            "files": "Files",
+            "date": "Date",
+            "state": "State",
+        }
         root.title(f"{APP_NAME} — Packet Mail")
         configure_identity(root)
         root.geometry("980x660")
@@ -161,8 +221,9 @@ class App(FeatureMixin):
         bar = ttk.Frame(root, padding=8)
         bar.pack(fill="x")
         for label, action in [("New", self.compose), ("Reply", self.reply), ("Forward", self.forward),
+                              ("View thread", self.open_thread_window),
                               ("Send / Receive", self.send_receive), ("Send queued", self.send_queued),
-                              ("Settings", self.settings)]:
+                              ("Settings", self.settings), ("Font", self.choose_body_font)]:
             ttk.Button(bar, text=label, command=action).pack(side="left", padx=3)
         panes = ttk.Panedwindow(root, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=8)
@@ -183,9 +244,11 @@ class App(FeatureMixin):
         panes.add(right, weight=1)
         top = ttk.Frame(right)
         right.add(top, weight=1)
-        self.tree = ttk.Treeview(top, columns=("from", "to", "subject", "files", "date", "state"), show="headings", selectmode="browse")
-        for col, label, width in [("from","From",95),("to","To",95),("subject","Subject",270),("files","Files",55),("date","Date",135),("state","State",95)]:
-            self.tree.heading(col, text=label)
+        self.tree = ttk.Treeview(top, columns=("kind", "from", "to", "subject", "files", "date", "state"),
+                                  show="headings", selectmode="browse")
+        for col, label, width in [("kind","Type",75),("from","From",95),("to","To",95),
+                                  ("subject","Subject",250),("files","Files",55),("date","Date",135),("state","State",95)]:
+            self.tree.heading(col, text=label, command=lambda c=col: self.sort_by(c))
             self.tree.column(col, width=width, minwidth=55)
         scroll = ttk.Scrollbar(top, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
@@ -193,18 +256,24 @@ class App(FeatureMixin):
         bold.configure(weight="bold")
         self.unread_font = bold
         self.tree.tag_configure("unread", font=bold)
-        self.tree.heading("#0", text="Thread")
-        self.tree.column("#0", width=170)
+        self.tree.heading("#0", text="Thread", command=lambda: self.sort_by("#0"))
+        self.tree.column("#0", width=185)
         scroll.pack(side="right", fill="y")
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.show)
-        self.tree.bind("<Double-1>", lambda _: self.edit() if self.folder in ("Drafts", "Outbox") else None)
+        self.tree.bind("<Double-1>", lambda _: self.edit() if self.folder in ("Drafts", "Outbox") else self.open_thread_window())
         bottom = ttk.Frame(right, padding=6)
         right.add(bottom, weight=1)
         self.heading = ttk.Label(bottom, text="Select a message", wraplength=760)
         self.heading.pack(anchor="w", pady=5)
-        self.attachment_button = ttk.Button(bottom, text="Attachments…", command=self.show_attachments, state="disabled")
-        self.attachment_button.pack(anchor="w", pady=(0, 4))
+        meta_row = ttk.Frame(bottom)
+        meta_row.pack(anchor="w", pady=(0, 4))
+        self.attachment_button = ttk.Button(meta_row, text="Attachments…", command=self.show_attachments, state="disabled")
+        self.attachment_button.pack(side="left")
+        self.sevenplus_button = ttk.Button(meta_row, text="Open 7+ file…", command=self.open_7plus_attachments, state="disabled")
+        self.sevenplus_button.pack(side="left", padx=(6, 0))
+        self.thread_button = ttk.Button(meta_row, text="Thread (1)", command=self.open_thread_window, state="disabled")
+        self.thread_button.pack(side="left", padx=(6, 0))
         self.body = tk.Text(bottom, wrap="word", state="disabled", height=12)
         self.body.pack(fill="both", expand=True)
         self.status = tk.StringVar(value="Ready")
@@ -308,39 +377,197 @@ class App(FeatureMixin):
         self.current = None
         self.refresh()
 
+    def sort_by(self, col):
+        if self.sort_col == col:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col = col
+            self.sort_desc = col in ("date", "id")
+        self.refresh()
+
+    def _update_sort_headings(self):
+        for col, base in self._col_labels.items():
+            arrow = ""
+            if self.sort_col == col:
+                arrow = " ▼" if self.sort_desc else " ▲"
+            self.tree.heading(col, text=base + arrow)
+
+    def _sort_key(self, row, count, attachments):
+        col = self.sort_col
+        if col == "#0":
+            return (count, (thread_subject(row["subject"]) or "").casefold(), int(row["id"]))
+        if col == "kind":
+            return ((row["kind"] or "").casefold(), int(row["id"]))
+        if col == "from":
+            return ((row["sender"] or "").casefold(), int(row["id"]))
+        if col == "to":
+            return ((row["recipient"] or "").casefold(), int(row["id"]))
+        if col == "subject":
+            return ((thread_subject(row["subject"]) or row["subject"] or "").casefold(), int(row["id"]))
+        if col == "files":
+            return (1 if row["id"] in attachments else 0, int(row["id"]))
+        if col == "date":
+            return ((row["date"] or row["stored_at"] or "").casefold(), int(row["id"]))
+        if col == "state":
+            rank = (2 if row["unread"] else 0) + (1 if row["flagged"] else 0) + int(row["priority"] or 0)
+            return (rank, (row["state"] or "").casefold(), int(row["id"]))
+        return (int(row["id"]),)
+
     def refresh(self):
         self.tree.delete(*self.tree.get_children())
         self.current = None
         self.heading.configure(text="Select a message")
+        self.thread_button.configure(text="Thread (1)", state="disabled")
         self.set_body("")
         kind = {"Private": "P", "Bulletin": "B", "Traffic": "T"}.get(self.kind_filter.get(), "")
-        rows = self.store.search(self.folder, self.search_var.get(), kind,
-                                 self.unread_filter.get(), self.flag_filter.get())
+        summaries = list(self.store.thread_summaries(
+            self.folder, self.search_var.get(), kind,
+            self.unread_filter.get(), self.flag_filter.get()
+        ))
         attachments = self.store.attachment_ids()
+        summaries.sort(
+            key=lambda item: self._sort_key(item[0], item[1], attachments),
+            reverse=self.sort_desc,
+        )
+        self._update_sort_headings()
         self.tree.configure(show="tree headings" if self.config.thread_view else "headings")
         groups = {}
         if self.config.thread_view:
-            for r in rows:
-                groups.setdefault(thread_subject(r["subject"]), []).append(r)
+            for r, count in summaries:
+                key = _row_field(r, "thread_id") or thread_subject(r["subject"])
+                groups.setdefault(key, []).append((r, count))
         parents = {}
-        for r in rows:
+        for r, count in summaries:
             parent = ""
+            badge = f"[{count}]" if count > 1 else ""
             if self.config.thread_view:
-                key = thread_subject(r["subject"])
+                key = _row_field(r, "thread_id") or thread_subject(r["subject"])
                 if key not in parents:
                     parent = f"thread:{len(parents)}"
                     parents[key] = parent
-                    self.tree.insert("", "end", iid=parent, text=f"{key or '(no subject)'} ({len(groups[key])})", open=True)
+                    label = thread_subject(r["subject"]) or "(no subject)"
+                    total_in_group = len(groups[key])
+                    self.tree.insert("", "end", iid=parent, text=f"{label} ({total_in_group})", open=True)
                 parent = parents[key]
             state = r["state"] or ("Unread" if r["unread"] else "")
             if r["flagged"]:
                 state = "⚑ " + state
             if r["priority"]:
                 state = ("Urgent " if r["priority"] == 2 else "High ") + state
-            self.tree.insert(parent, "end", iid=str(r["id"]), tags=("unread",) if r["unread"] else (),
-                             values=(r["sender"], r["recipient"], r["subject"], "Yes" if r["id"] in attachments else "", r["date"], state))
+            self.tree.insert(
+                parent, "end", iid=str(r["id"]), text=badge,
+                tags=("unread",) if r["unread"] else (),
+                values=(_kind_label(r["kind"]), r["sender"], r["recipient"], r["subject"],
+                        "Yes" if r["id"] in attachments else "", r["date"], state),
+            )
+
+    @staticmethod
+    def _detect_cp437_font():
+        candidates = (
+            "AcPlus IBM VGA 9x16",
+            "AcPlus_IBM_VGA_9x16",
+            "Px437 IBM VGA 8",
+            "Px437 IBM VGA8",
+            "Px437 ATI 8x16",
+            "Terminus",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+        )
+        try:
+            available = {name.casefold(): name for name in tkfont.families()}
+        except tk.TclError:
+            return "TkFixedFont"
+        for name in candidates:
+            if name.casefold() in available:
+                return available[name.casefold()]
+        return "TkFixedFont"
+
+    def _body_font_spec(self):
+        default_size = 13 if "VGA" in getattr(self, "cp437_font_family", "").upper() else 11
+        family = getattr(self, "body_font_family", None) or (
+            self.cp437_font_family if getattr(self, "use_cp437_font", True) else "TkFixedFont"
+        )
+        size = int(getattr(self, "body_font_size", default_size) or default_size)
+        return family, size
+
+    def _apply_body_font(self):
+        try:
+            family, size = self._body_font_spec()
+            self.body.configure(font=(family, size))
+        except Exception as exc:
+            print(f"[ui] Failed to apply body font: {exc}")
+
+    def choose_body_font(self):
+        try:
+            families = sorted({f for f in tkfont.families() if f and not f.startswith("@")}, key=str.casefold)
+        except Exception:
+            families = ["TkFixedFont"]
+        cur_family, cur_size = self._body_font_spec()
+
+        win = tk.Toplevel(self.root if hasattr(self, "root") else None)
+        win.title("Message Font")
+        win.transient(self.root if hasattr(self, "root") else None)
+        win.grab_set()
+
+        ttk.Label(win, text="Font family:").grid(row=0, column=0, sticky="w", padx=10, pady=(10, 4))
+        family_var = tk.StringVar(value=cur_family)
+        combo = ttk.Combobox(win, textvariable=family_var, values=families, width=38)
+        combo.grid(row=0, column=1, padx=10, pady=(10, 4), sticky="ew")
+
+        ttk.Label(win, text="Font size:").grid(row=1, column=0, sticky="w", padx=10, pady=4)
+        size_var = tk.IntVar(value=cur_size)
+        spin = ttk.Spinbox(win, from_=6, to=36, textvariable=size_var, width=8)
+        spin.grid(row=1, column=1, padx=10, pady=4, sticky="w")
+
+        preview = tk.Text(win, height=5, width=52, font=(cur_family, cur_size))
+        preview.insert("1.0", "┌───┬───┐  G8MNY @ GB7CIP\n│ A │ B │  0123456789 ABCDEF")
+        preview.configure(state="disabled")
+        preview.grid(row=2, column=0, columnspan=2, padx=10, pady=8, sticky="nsew")
+
+        def update_preview(*_):
+            try:
+                sz = max(6, min(36, int(size_var.get())))
+                preview.configure(font=(family_var.get() or "TkFixedFont", sz))
+            except Exception:
+                pass
+
+        family_var.trace_add("write", update_preview)
+        size_var.trace_add("write", update_preview)
+
+        def apply_and_close():
+            try:
+                chosen_family = (family_var.get() or "TkFixedFont").strip()
+                chosen_size = max(6, min(36, int(size_var.get())))
+                self.body_font_family = chosen_family
+                self.body_font_size = chosen_size
+                if hasattr(self, "config"):
+                    if hasattr(self.config, "body_font_family"):
+                        self.config.body_font_family = chosen_family
+                    if hasattr(self.config, "body_font_size"):
+                        self.config.body_font_size = chosen_size
+                if hasattr(self, "save_config") and callable(self.save_config):
+                    self.save_config()
+                self._apply_body_font()
+                if hasattr(self, "show") and getattr(self, "current", None) is not None:
+                    self.show()
+            except Exception as exc:
+                print(f"[ui] Font selection error: {exc}")
+            finally:
+                win.destroy()
+
+        def reset_vga():
+            vga = getattr(self, "cp437_font_family", "TkFixedFont")
+            family_var.set(vga)
+            size_var.set(13 if "VGA" in vga.upper() else 11)
+
+        btns = ttk.Frame(win)
+        btns.grid(row=3, column=0, columnspan=2, pady=(0, 10))
+        ttk.Button(btns, text="Reset VGA", command=reset_vga).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        ttk.Button(btns, text="Apply", command=apply_and_close).pack(side="left", padx=4)
 
     def set_body(self, text):
+        self._apply_body_font()
         self.body.configure(state="normal")
         self.body.delete("1.0", "end")
         self.body.insert("1.0", text)
@@ -352,29 +579,201 @@ class App(FeatureMixin):
             self.current = None
             self.heading.configure(text="Select a message")
             self.attachment_button.configure(state="disabled")
+            self.thread_button.configure(text="Thread (1)", state="disabled")
+            self.sevenplus_button.configure(state="disabled")
             self.set_body("")
             return
         self.current = int(selected[0])
         r = self.store.get(self.current)
         if not r:
             return
-        self.heading.configure(text=f"{r['subject']}  |  {r['sender']} → {r['recipient']}  |  {r['date']}")
+        self.heading.configure(text=f"[{_kind_label(r['kind'])}] {r['subject']}  |  {r['sender']} → {r['recipient']}  |  {r['date']}")
         files = self.store.attachments(r["id"])
         self.attachment_button.configure(text=f"Attachments ({len(files)})…", state="normal" if files else "disabled")
-        self.set_body(r["body"])
+        tid = _row_field(r, "thread_id")
+        thread_rows = self.store.thread_messages(tid) if tid else [r]
+        t_count = len(thread_rows)
+        self.thread_button.configure(text=f"Thread ({t_count})", state="normal" if t_count > 1 or tid else "disabled")
+        self.sevenplus_button.configure(state="normal" if self._has_7plus_payload(r) else "disabled")
+        self.set_body(_body_for_display(r, use_cp437=getattr(self, "use_cp437_font", True)))
         if r["unread"]:
             self.store.update(r["id"], unread=0)
             self.tree.item(str(r["id"]), tags=())
-            self.tree.set(str(r["id"]), "state", r["state"])
+            state = r["state"] or ""
+            if r["flagged"]:
+                state = "⚑ " + state
+            if r["priority"]:
+                state = ("Urgent " if r["priority"] == 2 else "High ") + state
+            self.tree.set(str(r["id"]), "state", state)
+
+    def open_thread_window(self):
+        r = self.selected()
+        if not r:
+            return
+        tid = _row_field(r, "thread_id")
+        rows = self.store.thread_messages(tid) if tid else [r]
+        win = tk.Toplevel(self.root)
+        win.title(f"Thread — {r['subject'] or '(no subject)'}")
+        win.transient(self.root)
+        win.geometry("780x540")
+        frame = ttk.Frame(win, padding=10)
+        frame.pack(fill="both", expand=True)
+        text = tk.Text(frame, wrap="word", padx=8, pady=8)
+        try:
+            fam, sz = self._body_font_spec()
+            text.configure(font=(fam, sz))
+        except Exception:
+            pass
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        text.pack(side="left", fill="both", expand=True)
+        for item in rows:
+            parent_bid = _row_field(item, "parent_bid")
+            header = (
+                f"[{item['folder']}/{_kind_label(item['kind'])}] #{item['id']}  {item['sender']} → {item['recipient']}  ({item['date']})\n"
+                f"Subject: {item['subject']}  |  BID: {item['bid'] or '-'}"
+                + (f"  |  Reply-To: {parent_bid}" if parent_bid else "")
+                + "\n" + ("-" * 72) + "\n"
+            )
+            text.insert("end", header)
+            text.insert("end", _body_for_display(item, use_cp437=getattr(self, "use_cp437_font", True)) + "\n\n")
+        text.configure(state="disabled")
+        ttk.Button(win, text="Close", command=win.destroy).pack(pady=(0, 8))
+        bind_cancel(win)
 
     def selected(self):
         return self.store.get(self.current) if self.current is not None else None
+
+    def _7plus_group_for_row(self, row):
+        if row is None:
+            return None
+        folder_rows = [dict(r) for r in self.store.list(self.folder)]
+        grp = find_group_for_row(folder_rows, row)
+        if grp is not None:
+            return grp
+        tid = _row_field(row, "thread_id")
+        if tid:
+            trows = [dict(r) for r in self.store.thread_messages(tid)]
+            grp = find_group_for_row(trows, row)
+            if grp is not None:
+                return grp
+        return None
+
+    def _7plus_candidate_rows(self, row):
+        if row is None:
+            return []
+        grp = self._7plus_group_for_row(row)
+        if grp is not None:
+            return [grp.parts[p] for p in sorted(grp.parts)]
+        tid = _row_field(row, "thread_id")
+        rows = list(self.store.thread_messages(tid)) if tid else [row]
+        matched = [item for item in rows if self._has_7plus_payload(item)]
+        return matched or ([row] if self._has_7plus_payload(row) else [])
+
+    @classmethod
+    def _has_7plus_payload(cls, row):
+        subj = _row_field(row, "subject", "")
+        if parse_part_info(subj) is not None:
+            return True
+        body = _row_field(row, "body", "")
+        return ("go_7+." in body) or bool(re.search(r"\b7\s*plus\b|\b7plus\b", subj, re.I))
+
+    def _write_7plus_temp_files(self, row):
+        import os
+
+        grp = self._7plus_group_for_row(row)
+        rows = self._7plus_candidate_rows(row)
+        filename, data, warnings = _decode_7plus_rows(rows)
+        if not data:
+            detail = "; ".join(warnings) if warnings else "no decodable 7+ lines found"
+            if grp is not None and grp.missing:
+                detail = f"missing parts {grp.missing} of {grp.total}; {detail}"
+            raise ValueError(f"Could not decode 7+ payload ({detail}).")
+        if grp is not None and not grp.complete:
+            missing = ", ".join(str(p) for p in grp.missing)
+            warnings.append(f"Missing part(s) {missing} of {grp.total}; output may be incomplete.")
+        base_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "pmmlinux-7plus"
+        run_dir = base_dir / f"msg-{row['id']}-{secrets.token_hex(4)}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(base_dir, 0o700)
+            os.chmod(run_dir, 0o700)
+        except OSError:
+            pass
+        target = run_dir / _safe_temp_filename(filename)
+        target.write_bytes(data)
+        return run_dir, [target], warnings
+
+    @staticmethod
+    def _launch_desktop_target(target_path):
+        import shutil
+        import subprocess
+
+        for cmd in (("xdg-open", str(target_path)), ("gio", "open", str(target_path))):
+            exe = shutil.which(cmd[0])
+            if exe:
+                subprocess.Popen(
+                    [exe, *cmd[1:]],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+        return False
+
+    def open_7plus_attachments(self):
+        r = self.selected()
+        if not r:
+            return
+        try:
+            run_dir, files, warnings = self._write_7plus_temp_files(r)
+        except ValueError as exc:
+            messagebox.showwarning("7+ attachment", str(exc), parent=self.root)
+            return
+        except OSError as exc:
+            messagebox.showerror("7+ attachment", f"Could not write temporary file: {exc}", parent=self.root)
+            return
+
+        win = tk.Toplevel(self.root)
+        win.transient(self.root)
+        win.title("7+ decoded attachments")
+        ttk.Label(win, text=f"Temporary folder: {run_dir}", padding=(10, 10, 10, 4), wraplength=540).pack(anchor="w")
+        if warnings:
+            ttk.Label(win, text="Warnings: " + " | ".join(warnings), padding=(10, 0, 10, 6), wraplength=540).pack(anchor="w")
+        listing = tk.Listbox(win, width=64, height=min(8, max(3, len(files))), exportselection=False)
+        listing.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        for p in files:
+            listing.insert("end", f"{p.name} ({p.stat().st_size} bytes)")
+        listing.selection_set(0)
+
+        def selected_file():
+            sel = listing.curselection()
+            return files[sel[0]] if sel else files[0]
+
+        def open_default():
+            target = selected_file()
+            if not self._launch_desktop_target(target):
+                messagebox.showerror("Open attachment", "No desktop opener (xdg-open / gio) found.", parent=win)
+
+        def show_in_explorer():
+            if not self._launch_desktop_target(run_dir):
+                messagebox.showerror("File explorer", "No file manager opener (xdg-open / gio) found.", parent=win)
+
+        btns = ttk.Frame(win, padding=10)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Open in default app", command=open_default).pack(side="left")
+        ttk.Button(btns, text="Show in file explorer", command=show_in_explorer).pack(side="left", padx=6)
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
+        bind_cancel(win)
+        self.status.set(f"Extracted {len(files)} 7+ file(s) to {run_dir}")
 
     def show_attachments(self):
         if self.current is None:
             return
         files = self.store.attachments(self.current)
         win = tk.Toplevel(self.root)
+        win.transient(self.root)
         win.title("Message attachments")
         listing = tk.Listbox(win, width=55, height=min(8, max(3, len(files))), exportselection=False)
         listing.pack(fill="x", padx=10, pady=(10, 6))
@@ -568,19 +967,32 @@ class App(FeatureMixin):
         def work():
             items, errors, skipped = [], [], 0
             with self.connection.use(cfg) as s:
-                for row in s.mine():
-                    old = known.get(row["number"])
+                rows = list(s.mine())
+                for fetch_name, fn in (("bulletins", getattr(s, "bulletins", None)),
+                                       ("traffic", getattr(s, "traffic", None))):
+                    if callable(fn):
+                        try:
+                            rows.extend(fn())
+                        except BpqError as exc:
+                            errors.append(f"{fetch_name}: {exc}")
+                seen_numbers = set()
+                for row in rows:
+                    num = row["number"]
+                    if num in seen_numbers:
+                        continue
+                    seen_numbers.add(num)
+                    old = known.get(num)
                     if old and old["subject"] == row["subject"] and old["sender"] == row["sender"] and old["date"].startswith(row["date"]):
                         skipped += 1
                         continue
                     try:
-                        msg = s.read(row["number"])
+                        msg = s.read(num)
                         if old and old["bid"] == msg["bid"]:
                             skipped += 1
                             continue
-                        items.append((row["number"], msg))
+                        items.append((num, msg))
                     except BpqError as exc:
-                        errors.append(f"#{row['number']}: {exc}")
+                        errors.append(f"#{num}: {exc}")
             pop_items = []
             if cfg.attachment_pop_enabled:
                 try:
@@ -607,9 +1019,13 @@ class App(FeatureMixin):
                     if existing["number"] is None:
                         self.store.update(existing["id"], number=number)
                     continue
-                self.store.add(folder="Inbox", node=node, number=number, bid=m["bid"],
+                mail_id = self.store.add(folder="Inbox", node=node, number=number, bid=m["bid"],
                                kind=m["kind"], sender=m["sender"], recipient=m["to"],
                                subject=m["subject"], body=m["body"], date=m["date"], unread=1)
+                raw_bytes = m.get("raw_bytes")
+                if raw_bytes is None and isinstance(m.get("body"), str):
+                    raw_bytes = m["body"].encode("latin-1", errors="replace")
+                self.store.set_raw_body(mail_id, raw_bytes)
                 self.mail_report.text_received += 1
             for uid, m in pop_items:
                 if m["files"]:
@@ -621,6 +1037,10 @@ class App(FeatureMixin):
                     if existing:
                         self.store.update(mail_id, body=m["body"])
                     self.store.set_attachments(mail_id, m["files"])
+                    raw_bytes = m.get("raw_bytes")
+                    if raw_bytes is None and isinstance(m.get("body"), str):
+                        raw_bytes = m["body"].encode("latin-1", errors="replace")
+                    self.store.set_raw_body(mail_id, raw_bytes)
                 self.store.mark_pop(node, uid)
             self.refresh()
             self.status.set(self.sync_summary + (f" · {len(errors)} errors" if errors else ""))
@@ -644,7 +1064,8 @@ class App(FeatureMixin):
             self.finish_mail_report()
         self.run(work, done, "Receive")
 
-    def compose(self, recipient="", subject="", body="", kind="P", edit_id=None, files=None):
+    def compose(self, recipient="", subject="", body="", kind="P", edit_id=None, files=None,
+                parent_bid="", thread_id=""):
         win = tk.Toplevel(self.root)
         win.title("Compose packet message")
         win.geometry("760x520")
@@ -776,7 +1197,10 @@ class App(FeatureMixin):
                 return
             folder = "Drafts" if draft else "Outbox"
             fields = dict(folder=folder, kind=types[typ.get()], recipient=to, subject=sub, body=msg,
-                          sender=self.config.callsign, date=stamp(), state="" if draft else "Queued")
+                          sender=self.config.callsign, date=stamp(), state="" if draft else "Queued",
+                          parent_bid=(parent_bid or "").strip().upper())
+            if thread_id:
+                fields["thread_id"] = thread_id
             if edit_id is None:
                 message_id = self.store.add(**fields)
             else:
@@ -808,7 +1232,8 @@ class App(FeatureMixin):
                 return
             for subj, part_body in parts:
                 self.store.add(folder="Outbox", kind=types[typ.get()], recipient=to, subject=subj,
-                               body=part_body, sender=self.config.callsign, date=stamp(), state="Queued")
+                               body=part_body, sender=self.config.callsign, date=stamp(), state="Queued",
+                               parent_bid=(parent_bid or "").strip().upper(), thread_id=thread_id)
             win.destroy()
             self.folder_var.set("Outbox")
             self.change_folder()
@@ -826,14 +1251,21 @@ class App(FeatureMixin):
         r = self.selected()
         if r:
             subject = r["subject"] if r["subject"].lower().startswith("re:") else "Re: " + r["subject"]
-            self.compose(r["sender"], subject[:60], "\n\n" + "\n".join("> " + l for l in r["body"].splitlines()))
+            self.compose(
+                r["sender"],
+                subject[:60],
+                "\n\n" + "\n".join("> " + l for l in _body_for_display(r, use_cp437=getattr(self, "use_cp437_font", True)).splitlines()),
+                parent_bid=(r["bid"] or "").strip().upper(),
+                thread_id=_row_field(r, "thread_id"),
+            )
 
     def forward(self):
         r = self.selected()
         if r:
             self.compose("", ("Fwd: " + r["subject"])[:60],
                          f"From: {r['sender']}\nTo: {r['recipient']}\nSubject: {r['subject']}\n\n{r['body']}",
-                         files=[(f["name"], f["data"]) for f in self.store.attachments(r["id"])])
+                         files=[(f["name"], f["data"]) for f in self.store.attachments(r["id"])],
+                         thread_id=_row_field(r, "thread_id"))
 
     def edit(self):
         r = self.selected()
@@ -842,7 +1274,8 @@ class App(FeatureMixin):
                 return
             if r["state"] == "Unconfirmed" and not self.confirm_action("Check BBS first", "This message may already have been sent. Have you checked the BBS?"):
                 return
-            self.compose(r["recipient"], r["subject"], r["body"], r["kind"], r["id"])
+            self.compose(r["recipient"], r["subject"], _body_for_display(r, use_cp437=getattr(self, "use_cp437_font", True)), r["kind"], r["id"],
+                         parent_bid=_row_field(r, "parent_bid"), thread_id=_row_field(r, "thread_id"))
 
     def trash(self):
         r = self.selected()
@@ -957,17 +1390,34 @@ class App(FeatureMixin):
     def import_b2f_messages(self, node, messages):
         received = 0
         for m in messages:
-            existing = self.store.find_b2f_bid(node, m["mid"])
+            files = m.get("files") or []
+            existing = self.store.find_b2f_bid(node, m["mid"]) if m.get("mid") else None
+            if not existing:
+                candidates = [
+                    r for folder in ("Inbox", "Archive", "Trash") for r in self.store.list(folder)
+                    if r["node"].casefold() == node.casefold()
+                    and r["subject"] == m["subject"]
+                    and r["sender"].casefold() == m["sender"].casefold()
+                ]
+                existing = candidates[0] if candidates else None
             if existing:
-                # A terminal download may contain only LinBPQ's attachment notice.
-                self.store.update(existing["id"], body=m["body"], b2f_complete=1)
-                if m["files"]:
-                    self.store.set_attachments(existing["id"], m["files"])
+                patch = {"b2f_complete": 1}
+                if m.get("body"):
+                    patch["body"] = m["body"]
+                self.store.update(existing["id"], **patch)
+                if files:
+                    self.store.set_attachments(existing["id"], files)
+                consolelog.record(f"B2F import: linked {len(files)} file(s) to existing #{existing['id']} ({m.get('mid')})")
                 continue
-            mid = self.store.add(folder="Inbox", node=node, bid=m["mid"], kind=m["kind"], sender=m["sender"],
-                                 recipient=m["recipient"], subject=m["subject"], body=m["body"], date=m["date"], unread=1)
-            self.store.set_attachments(mid, m["files"])
+            mid = self.store.add(
+                folder="Inbox", node=node, bid=m["mid"], kind=m["kind"],
+                sender=m["sender"], recipient=m["recipient"], subject=m["subject"],
+                body=m["body"], date=m["date"], unread=1,
+            )
+            if files:
+                self.store.set_attachments(mid, files)
             self.store.update(mid, b2f_complete=1)
+            consolelog.record(f"B2F import: added #{mid} with {len(files)} file(s) ({m.get('mid')})")
             received += 1
         return received
 
@@ -1142,6 +1592,7 @@ class App(FeatureMixin):
                 else:
                     b2f.remove_recovery(result["recovery"])
             self.refresh()
+            self.b2f_confirmed = False
             problem = error or result.get("error", "")
             if problem or not all_sent:
                 self.finish_mail_report(problem or "Some messages were deferred or not confirmed")
@@ -1178,7 +1629,8 @@ class App(FeatureMixin):
                 self.finish_mail_report()
             return
         r = self.pending.pop(0)
-        if self.store.attachments(r["id"]) and cfg.attachment_transport == "b2f":
+        files = [(f["name"], f["data"]) for f in self.store.attachments(r["id"])]
+        if files and cfg.attachment_transport == "b2f":
             if self.background:
                 self.background = False
                 self.status.set("B2F attachments remain queued for a manual exchange")
@@ -1187,7 +1639,6 @@ class App(FeatureMixin):
             self.start_b2f([r], after=lambda: self.send_next(cfg))
             return
         self.store.update(r["id"], state="Sending")
-        files = [(f["name"], f["data"]) for f in self.store.attachments(r["id"])]
         attempted = False
         def mark_attempted():
             nonlocal attempted
