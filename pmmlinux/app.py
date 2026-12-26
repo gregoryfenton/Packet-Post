@@ -295,6 +295,10 @@ class App(FeatureMixin):
         self.recover_b2f()
         self.connection = Connection()
         self.results = queue.Queue()
+        self._sync_events = queue.Queue()
+        self._pending_tree_rows = {}
+        self._tree_flush_after_id = None
+        self._live_event_handler = None
         self.busy = False
         self.closing = False
         self.folder = "Inbox"
@@ -444,6 +448,7 @@ class App(FeatureMixin):
                 if choice != "exit":
                     return
         self.closing = True
+        self._cancel_pending_flush()
         consolelog.record("Packet Post closed")
         self.connection.close()
         self.store.close()
@@ -947,7 +952,188 @@ class App(FeatureMixin):
     def confirm_action(self, title, text, parent=None):
         return not self.config.confirm_actions or messagebox.askyesno(title, text, parent=parent or self.root)
 
+    _tree_flush_interval_ms = 200
+
+    def _ensure_live_state(self):
+        if not hasattr(self, "_sync_events") or self._sync_events is None:
+            self._sync_events = queue.Queue()
+        if not hasattr(self, "_pending_tree_rows") or self._pending_tree_rows is None:
+            self._pending_tree_rows = {}
+        if not hasattr(self, "_tree_flush_after_id"):
+            self._tree_flush_after_id = None
+        if not hasattr(self, "_live_event_handler"):
+            self._live_event_handler = None
+
+    def _emit_sync_event(self, event_type, payload):
+        """Enqueue a verified/committed worker event for the Tk main thread."""
+        self._ensure_live_state()
+        self._sync_events.put((event_type, payload))
+
+    def _drain_sync_events(self):
+        self._ensure_live_state()
+        handler = self._live_event_handler
+        while True:
+            try:
+                event_type, payload = self._sync_events.get_nowait()
+            except queue.Empty:
+                break
+            if handler is not None:
+                handler(event_type, payload)
+
+    def _cancel_pending_flush(self):
+        self._ensure_live_state()
+        after_id = self._tree_flush_after_id
+        self._tree_flush_after_id = None
+        if after_id is not None and hasattr(self, "root"):
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+        self._pending_tree_rows.clear()
+
+    def _refresh_folder_badges(self):
+        if hasattr(self, "folder_buttons") and "Inbox" in self.folder_buttons:
+            unread = self.store.unread_count()
+            self.folder_buttons["Inbox"].configure(text=f"Inbox ({unread})" if unread else "Inbox")
+        if hasattr(self, "outbox_status"):
+            rows = self.store.list("Outbox")
+            queued = sum(r["state"] == "Queued" for r in rows)
+            other = len(rows) - queued
+            self.outbox_status.set(f"Outbox: {len(rows)}" + (f" ({queued} queued, {other} other)" if rows else ""))
+
+    def _row_matches_active_filters(self, row):
+        if row["folder"] != getattr(self, "folder", "Inbox"):
+            return False
+        if hasattr(self, "kind_filter"):
+            kind = {"Private": "P", "Bulletin": "B", "Traffic": "T"}.get(self.kind_filter.get(), "")
+            if kind and row["kind"] != kind:
+                return False
+        if hasattr(self, "unread_filter") and self.unread_filter.get() and not row["unread"]:
+            return False
+        if hasattr(self, "flag_filter") and self.flag_filter.get() and not row["flagged"]:
+            return False
+        if hasattr(self, "search_var"):
+            query = self.search_var.get().strip().casefold()
+            if query:
+                haystack = " ".join(
+                    str(_row_field(row, k, "")) for k in ("sender", "recipient", "subject", "body", "date")
+                ).casefold()
+                if query not in haystack:
+                    return False
+        return True
+
+    def _format_tree_row(self, row, attachments):
+        state = row["state"] or ("Unread" if row["unread"] else "")
+        if row["flagged"]:
+            state = "⚑ " + state
+        if row["priority"]:
+            state = ("Urgent " if row["priority"] == 2 else "High ") + state
+        tags = ("unread",) if row["unread"] else ()
+        values = (
+            _kind_label(row["kind"]),
+            row["sender"],
+            row["recipient"],
+            row["subject"],
+            "Yes" if row["id"] in attachments else "",
+            row["date"],
+            state,
+        )
+        return values, tags
+
+    def _queue_tree_upsert(self, mail_id, folder):
+        """Coalesce an incremental Treeview insert/update for a committed row."""
+        self._ensure_live_state()
+        self._refresh_folder_badges()
+        if folder != getattr(self, "folder", "Inbox"):
+            return
+        self._pending_tree_rows[int(mail_id)] = folder
+        if self._tree_flush_after_id is None and hasattr(self, "root"):
+            self._tree_flush_after_id = self.root.after(self._tree_flush_interval_ms, self._flush_pending_rows)
+
+    def _find_or_create_thread_parent(self, row):
+        key = _row_field(row, "thread_id") or thread_subject(row["subject"])
+        label = thread_subject(row["subject"]) or "(no subject)"
+        for item_id in self.tree.get_children(""):
+            if str(item_id) == f"thread:{key}":
+                return item_id
+        parent = f"thread:{key}"
+        pos = 0 if (getattr(self, "sort_col", "id") == "id" and getattr(self, "sort_desc", True)) else "end"
+        self.tree.insert("", pos, iid=parent, text=label, open=True)
+        return parent
+
+    def _flush_pending_rows(self):
+        self._ensure_live_state()
+        self._tree_flush_after_id = None
+        if getattr(self, "closing", False) or not self._pending_tree_rows:
+            return
+        pending_ids = list(self._pending_tree_rows.keys())
+        self._pending_tree_rows.clear()
+        if not hasattr(self, "tree"):
+            return
+        selection = self.tree.selection()
+        focus = self.tree.focus()
+        try:
+            yview = self.tree.yview()
+        except Exception:
+            yview = None
+        attachments = self.store.attachment_ids()
+        thread_view = bool(getattr(getattr(self, "config", None), "thread_view", False))
+        insert_pos = 0 if (getattr(self, "sort_col", "id") == "id" and getattr(self, "sort_desc", True)) else "end"
+        for mail_id in pending_ids:
+            row = self.store.get(mail_id)
+            iid = str(mail_id)
+            if not row or not self._row_matches_active_filters(row):
+                continue
+            values, tags = self._format_tree_row(row, attachments)
+            if self.tree.exists(iid):
+                self.tree.item(iid, tags=tags, values=values)
+            else:
+                parent = self._find_or_create_thread_parent(row) if thread_view else ""
+                self.tree.insert(parent, insert_pos, iid=iid, text="", tags=tags, values=values)
+        if selection:
+            valid = [s for s in selection if self.tree.exists(s)]
+            if valid:
+                self.tree.selection_set(valid)
+        if focus and self.tree.exists(focus):
+            self.tree.focus(focus)
+        if yview is not None:
+            try:
+                self.tree.yview_moveto(yview[0])
+            except Exception:
+                pass
+
+    def _reconcile_view(self):
+        """Cancel pending coalesced updates, drain remaining events, and reconcile cleanly."""
+        self._cancel_pending_flush()
+        self._drain_sync_events()
+        self._cancel_pending_flush()
+        if not hasattr(self, "tree"):
+            return
+        selection = self.tree.selection()
+        focus = self.tree.focus()
+        current_id = getattr(self, "current", None)
+        try:
+            yview = self.tree.yview()
+        except Exception:
+            yview = None
+        self.refresh()
+        if selection:
+            valid = [s for s in selection if self.tree.exists(s)]
+            if valid:
+                self.tree.selection_set(valid)
+                if current_id is not None and self.tree.exists(str(current_id)):
+                    self.current = current_id
+        if focus and self.tree.exists(focus):
+            self.tree.focus(focus)
+        if yview is not None:
+            try:
+                self.tree.yview_moveto(yview[0])
+            except Exception:
+                pass
+        self._refresh_folder_badges()
+
     def poll(self):
+        self._drain_sync_events()
         try:
             while True:
                 done, result, error = self.results.get_nowait()
@@ -1056,11 +1242,84 @@ class App(FeatureMixin):
             self.settings()
             return
         self.begin_mail_report()
+        self._ensure_live_state()
         cfg = Config(**asdict(self.config))
         node = node_id(cfg)
         known = {r["number"]: dict(r) for folder in ("Inbox", "Trash", "Archive") for r in self.store.list(folder)
                  if r["node"] == node and r["number"] is not None}
         seen = self.store.seen_pop(node) if cfg.attachment_pop_enabled else set()
+        committed_terminal = set()
+        committed_pop = set()
+        live_counts = {"text": 0, "pop": 0, "skipped": 0}
+
+        def commit_terminal_msg(number, m):
+            key = (number, m.get("bid", ""))
+            if key in committed_terminal:
+                return
+            committed_terminal.add(key)
+            existing = self.store.find_bid(node, m["bid"]) if m.get("bid") else None
+            if existing:
+                if existing["number"] is None:
+                    self.store.update(existing["id"], number=number)
+                    self._queue_tree_upsert(existing["id"], existing["folder"])
+                return
+            mail_id = self.store.add(
+                folder="Inbox", node=node, number=number, bid=m["bid"],
+                kind=m["kind"], sender=m["sender"], recipient=m["to"],
+                subject=m["subject"], body=m["body"], date=m["date"], unread=1,
+            )
+            raw_bytes = m.get("raw_bytes")
+            if raw_bytes is None and isinstance(m.get("body"), str):
+                raw_bytes = m["body"].encode("latin-1", errors="replace")
+            self.store.set_raw_body(mail_id, raw_bytes)
+            self.mail_report.text_received += 1
+            live_counts["text"] += 1
+            self.status.set(
+                f"Receiving… (text: {live_counts['text']}, POP3: {live_counts['pop']}, skipped: {live_counts['skipped']})"
+            )
+            self._queue_tree_upsert(mail_id, "Inbox")
+
+        def commit_pop_msg(uid, m):
+            if uid in committed_pop:
+                return
+            committed_pop.add(uid)
+            if m.get("files"):
+                self.mail_report.attachment_received += 1
+                existing = self.store.find_bid(node, uid)
+                mail_id = existing["id"] if existing else self.store.add(
+                    folder="Inbox", node=node, bid=uid, kind="P", sender=m["sender"], recipient=m["recipient"],
+                    subject=m["subject"], body=m["body"], date=m["date"], unread=1,
+                )
+                folder = existing["folder"] if existing else "Inbox"
+                if existing:
+                    self.store.update(mail_id, body=m["body"])
+                self.store.set_attachments(mail_id, m["files"])
+                raw_bytes = m.get("raw_bytes")
+                if raw_bytes is None and isinstance(m.get("body"), str):
+                    raw_bytes = m["body"].encode("latin-1", errors="replace")
+                self.store.set_raw_body(mail_id, raw_bytes)
+                live_counts["pop"] += 1
+                self.status.set(
+                    f"Receiving… (text: {live_counts['text']}, POP3: {live_counts['pop']}, skipped: {live_counts['skipped']})"
+                )
+                self._queue_tree_upsert(mail_id, folder)
+            self.store.mark_pop(node, uid)
+
+        def on_sync_event(event_type, payload):
+            if event_type == "terminal_msg":
+                number, msg = payload
+                commit_terminal_msg(number, msg)
+            elif event_type == "terminal_skip":
+                live_counts["skipped"] += 1
+                self.status.set(
+                    f"Receiving… (text: {live_counts['text']}, POP3: {live_counts['pop']}, skipped: {live_counts['skipped']})"
+                )
+            elif event_type == "pop3_msg":
+                uid, msg = payload
+                commit_pop_msg(uid, msg)
+
+        self._live_event_handler = on_sync_event
+
         def work():
             items, errors, skipped = [], [], 0
             with self.connection.use(cfg) as s:
@@ -1081,67 +1340,55 @@ class App(FeatureMixin):
                     old = known.get(num)
                     if old and old["subject"] == row["subject"] and old["sender"] == row["sender"] and old["date"].startswith(row["date"]):
                         skipped += 1
+                        self._emit_sync_event("terminal_skip", num)
                         continue
                     try:
                         msg = s.read(num)
                         if old and old["bid"] == msg["bid"]:
                             skipped += 1
+                            self._emit_sync_event("terminal_skip", num)
                             continue
                         items.append((num, msg))
+                        self._emit_sync_event("terminal_msg", (num, msg))
                     except BpqError as exc:
                         errors.append(f"#{num}: {exc}")
             pop_items = []
             if cfg.attachment_pop_enabled:
                 pop_errors = []
                 try:
-                    pop_items = attachment_mail.fetch_mail(cfg, seen, errors=pop_errors)
+                    pop_items = attachment_mail.fetch_mail(
+                        cfg,
+                        seen,
+                        errors=pop_errors,
+                        on_message=lambda uid, parsed: self._emit_sync_event("pop3_msg", (uid, parsed)),
+                    )
                     errors.extend(f"POP3 attachments: {msg}" for msg in pop_errors)
                 except Exception as exc:
                     errors.append(f"POP3 attachments: {exc}")
             return items, errors, skipped, pop_items
+
         def done(result, error):
             background = self.background
             self.background = False
-            if error:
-                self.status.set("Receive failed")
-                self.finish_mail_report(error)
-                if not background:
-                    messagebox.showerror("Receive", error)
-                return
-            items, errors, skipped, pop_items = result
-            self.mail_report.skipped += skipped
-            self.mail_report.errors.extend(errors)
-            self.sync_summary = f"Sent {sent_count} · Text received {len(items)} · Skipped {skipped}"
-            for number, m in items:
-                existing = self.store.find_bid(node, m["bid"]) if m["bid"] else None
-                if existing:
-                    if existing["number"] is None:
-                        self.store.update(existing["id"], number=number)
-                    continue
-                mail_id = self.store.add(folder="Inbox", node=node, number=number, bid=m["bid"],
-                               kind=m["kind"], sender=m["sender"], recipient=m["to"],
-                               subject=m["subject"], body=m["body"], date=m["date"], unread=1)
-                raw_bytes = m.get("raw_bytes")
-                if raw_bytes is None and isinstance(m.get("body"), str):
-                    raw_bytes = m["body"].encode("latin-1", errors="replace")
-                self.store.set_raw_body(mail_id, raw_bytes)
-                self.mail_report.text_received += 1
-            for uid, m in pop_items:
-                if m["files"]:
-                    self.mail_report.attachment_received += 1
-                    existing = self.store.find_bid(node, uid)
-                    mail_id = existing["id"] if existing else self.store.add(
-                        folder="Inbox", node=node, bid=uid, kind="P", sender=m["sender"], recipient=m["recipient"],
-                        subject=m["subject"], body=m["body"], date=m["date"], unread=1)
-                    if existing:
-                        self.store.update(mail_id, body=m["body"])
-                    self.store.set_attachments(mail_id, m["files"])
-                    raw_bytes = m.get("raw_bytes")
-                    if raw_bytes is None and isinstance(m.get("body"), str):
-                        raw_bytes = m["body"].encode("latin-1", errors="replace")
-                    self.store.set_raw_body(mail_id, raw_bytes)
-                self.store.mark_pop(node, uid)
-            self.refresh()
+            try:
+                self._drain_sync_events()
+                if error:
+                    self.status.set("Receive failed")
+                    self.finish_mail_report(error)
+                    if not background:
+                        messagebox.showerror("Receive", error)
+                    return
+                items, errors, skipped, pop_items = result
+                self.mail_report.skipped += skipped
+                self.mail_report.errors.extend(errors)
+                self.sync_summary = f"Sent {sent_count} · Text received {len(items)} · Skipped {skipped}"
+                for number, m in items:
+                    commit_terminal_msg(number, m)
+                for uid, m in pop_items:
+                    commit_pop_msg(uid, m)
+            finally:
+                self._live_event_handler = None
+                self._reconcile_view()
             self.status.set(self.sync_summary + (f" · {len(errors)} errors" if errors else ""))
             self.notify_new(len(items))
             self.store.log("Sync summary", f"{sent_count} sent, {len(items)} received, {skipped} skipped, {len(errors)} errors"
@@ -1713,45 +1960,105 @@ class App(FeatureMixin):
                 return
             self.b2f_confirmed = True
         self.begin_mail_report(rows)
+        self._ensure_live_state()
         node = node_id(cfg)
         seen = self.store.known_bids(node)
         outgoing = []
+        row_by_mid = {}
         for row in rows:
             mid = row["bid"] or "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(12))
             self.store.update(row["id"], state="Sending", bid=mid, node=node)
-            outgoing.append(dict(mid=mid, sender=row["sender"] or cfg.callsign, recipient=row["recipient"],
-                                 subject=row["subject"], body=row["body"], kind=row["kind"],
-                                 files=[(f["name"], f["data"]) for f in self.store.attachments(row["id"])]))
+            item = dict(mid=mid, sender=row["sender"] or cfg.callsign, recipient=row["recipient"],
+                        subject=row["subject"], body=row["body"], kind=row["kind"],
+                        files=[(f["name"], f["data"]) for f in self.store.attachments(row["id"])])
+            outgoing.append(item)
+            row_by_mid[mid] = row
         recovery_root = self.store.path.parent / "b2f-recovery"
         metadata = {"node": node, "outgoing": [{"id": r["id"], "mid": m["mid"]} for r, m in zip(rows, outgoing)]}
         started = False
+        committed_inbound = set()
+        committed_status = {}
+        b2f_counts = {"received": 0, "sent": 0}
+
         def mark_started():
             nonlocal started
             started = True
+
+        def commit_b2f_inbound(message):
+            mid = message.get("mid", "")
+            if not mid or mid in committed_inbound:
+                return
+            committed_inbound.add(mid)
+            added = self.import_b2f_messages(node, [message])
+            b2f_counts["received"] += added
+            existing = self.store.find_b2f_bid(node, mid)
+            if existing:
+                self._queue_tree_upsert(existing["id"], existing["folder"])
+            self.status.set(f"B2F exchanging… (sent: {b2f_counts['sent']}/{len(rows)}, received: {b2f_counts['received']})")
+
+        def commit_b2f_status(mid, state):
+            row = row_by_mid.get(mid)
+            if not row or committed_status.get(mid) == state:
+                return
+            committed_status[mid] = state
+            if state == "sent":
+                self.store.update(row["id"], folder="Sent", state="Sent", date=stamp())
+                self.sent_count = getattr(self, "sent_count", 0) + 1
+                b2f_counts["sent"] += 1
+                self._queue_tree_upsert(row["id"], "Sent")
+            else:
+                if state == "deferred":
+                    self.mail_report.deferred.add(row["id"])
+                target_state = "Queued" if state in ("not_sent", "deferred") else "Unconfirmed"
+                self.store.update(row["id"], state=target_state)
+                self._queue_tree_upsert(row["id"], row["folder"])
+            self.status.set(f"B2F exchanging… (sent: {b2f_counts['sent']}/{len(rows)}, received: {b2f_counts['received']})")
+
+        def on_b2f_event(event_type, payload):
+            if event_type == "b2f_inbound":
+                commit_b2f_inbound(payload)
+            elif event_type == "b2f_status":
+                mid, state = payload
+                commit_b2f_status(mid, state)
+
+        self._live_event_handler = on_b2f_event
+
         def work():
-            return b2f.exchange(cfg, outgoing, seen, mark_started, recovery_root, metadata)
+            return b2f.exchange(
+                cfg,
+                outgoing,
+                seen,
+                mark_started,
+                recovery_root,
+                metadata,
+                on_inbound=lambda m: self._emit_sync_event("b2f_inbound", m),
+                on_status=lambda mid, st: self._emit_sync_event("b2f_status", (mid, st)),
+            )
+
         def done(result, error):
             result = result or {"status": {}, "inbound": []}
             statuses = result.get("status", {})
             all_sent = True
-            for row, item in zip(rows, outgoing):
-                state = statuses.get(item["mid"], "unknown" if started else "not_sent")
-                if state == "sent":
-                    self.store.update(row["id"], folder="Sent", state="Sent", date=stamp())
-                    self.sent_count = getattr(self, "sent_count", 0) + 1
-                else:
-                    all_sent = False
-                    if state == "deferred":
-                        self.mail_report.deferred.add(row["id"])
-                    self.store.update(row["id"], state="Queued" if state in ("not_sent", "deferred") else "Unconfirmed")
-            received = self.import_b2f_messages(node, result.get("inbound", []))
-            self.mail_report.b2f_received += len(result.get("inbound", []))
-            if result.get("recovery"):
-                if any(statuses.get(item["mid"]) not in ("sent", "not_sent", "deferred") for item in outgoing):
-                    b2f.quarantine_recovery(result["recovery"], "Outgoing delivery remains unconfirmed")
-                else:
-                    b2f.remove_recovery(result["recovery"])
-            self.refresh()
+            received = 0
+            try:
+                self._drain_sync_events()
+                for row, item in zip(rows, outgoing):
+                    state = statuses.get(item["mid"], "unknown" if started else "not_sent")
+                    if state != "sent":
+                        all_sent = False
+                    commit_b2f_status(item["mid"], state)
+                for m in result.get("inbound", []):
+                    commit_b2f_inbound(m)
+                received = b2f_counts["received"]
+                self.mail_report.b2f_received += len(result.get("inbound", []))
+                if result.get("recovery"):
+                    if any(statuses.get(item["mid"]) not in ("sent", "not_sent", "deferred") for item in outgoing):
+                        b2f.quarantine_recovery(result["recovery"], "Outgoing delivery remains unconfirmed")
+                    else:
+                        b2f.remove_recovery(result["recovery"])
+            finally:
+                self._live_event_handler = None
+                self._reconcile_view()
             self.b2f_confirmed = False
             problem = error or result.get("error", "")
             if problem or not all_sent:
@@ -1830,6 +2137,8 @@ class App(FeatureMixin):
             number, _ = result
             self.store.update(r["id"], folder="Sent", state="Sent", number=number, date=stamp())
             self.sent_count += 1
+            self.status.set(f"Sending… (sent: {self.sent_count}, remaining: {len(self.pending)})")
+            self._queue_tree_upsert(r["id"], "Sent")
             self.send_next(cfg)
         self.run(work, done, "Send")
 

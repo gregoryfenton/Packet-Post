@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 
 from .bpq import BpqError, Session, redact_secret
@@ -89,7 +91,42 @@ def bbs_connection(config):
         yield fresh.sock, fresh.welcome
 
 
-def exchange(config, messages, seen, on_start=lambda: None, recovery_root=None, metadata=None):
+def _is_valid_inbound_message(message):
+    return (
+        isinstance(message, dict)
+        and all(
+            isinstance(message.get(k), str)
+            for k in ("mid", "kind", "sender", "recipient", "subject", "body", "date")
+        )
+        and bool(message["mid"])
+        and isinstance(message.get("files"), list)
+    )
+
+
+def _poll_journal_updates(journal, emitted_inbound, emitted_status, on_inbound, on_status):
+    if not journal.exists():
+        return
+    try:
+        snapshot = read_journal(journal)
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if on_inbound is not None and isinstance(snapshot.get("inbound"), list):
+        for message in snapshot["inbound"]:
+            if not _is_valid_inbound_message(message):
+                continue
+            mid = message["mid"]
+            if mid not in emitted_inbound:
+                emitted_inbound.add(mid)
+                on_inbound(message)
+    if on_status is not None and isinstance(snapshot.get("status"), dict):
+        for mid, state in snapshot["status"].items():
+            if state in ("sent", "deferred", "rejected", "not_sent") and emitted_status.get(mid) != state:
+                emitted_status[mid] = state
+                on_status(mid, state)
+
+
+def exchange(config, messages, seen, on_start=lambda: None, recovery_root=None, metadata=None,
+             on_inbound=None, on_status=None):
     helper = helper_path(config)
     if not helper:
         raise BpqError("B2F helper missing. Build it with b2f-helper/build.sh or set its path in B2F settings.")
@@ -113,13 +150,57 @@ def exchange(config, messages, seen, on_start=lambda: None, recovery_root=None, 
                 request = dict(fd=sock.fileno(), call=config.callsign, target=config.b2f_target,
                                locator=config.b2f_locator, journal=str(journal), outbound=outgoing, seen=list(seen),
                                banner=banner, debug=config.debug, raw=True)
+                payload = json.dumps(request).encode()
                 on_start()
-                try:
-                    proc = subprocess.run([helper], input=json.dumps(request).encode(), pass_fds=(sock.fileno(), lock.fileno()),
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=660)
-                    error = "" if proc.returncode == 0 else proc.stderr.decode(errors="replace").strip() or "B2F exchange failed"
-                except subprocess.TimeoutExpired:
-                    error = "B2F exchange timed out"
+                if on_inbound is None and on_status is None:
+                    try:
+                        proc = subprocess.run([helper], input=payload, pass_fds=(sock.fileno(), lock.fileno()),
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=660)
+                        error = "" if proc.returncode == 0 else proc.stderr.decode(errors="replace").strip() or "B2F exchange failed"
+                    except subprocess.TimeoutExpired:
+                        error = "B2F exchange timed out"
+                else:
+                    emitted_inbound = set()
+                    emitted_status = {}
+                    stderr_chunks = []
+                    proc = subprocess.Popen(
+                        [helper],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        pass_fds=(sock.fileno(), lock.fileno()),
+                    )
+                    def drain_stderr():
+                        try:
+                            stderr_chunks.append(proc.stderr.read())
+                        except OSError:
+                            pass
+                    stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+                    stderr_thread.start()
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.write(payload)
+                            proc.stdin.close()
+                        deadline = time.monotonic() + 660
+                        error = ""
+                        while proc.poll() is None:
+                            _poll_journal_updates(journal, emitted_inbound, emitted_status, on_inbound, on_status)
+                            if time.monotonic() >= deadline:
+                                proc.kill()
+                                proc.wait(timeout=5)
+                                error = "B2F exchange timed out"
+                                break
+                            time.sleep(0.2)
+                        else:
+                            stderr_thread.join(timeout=2)
+                            stderr_text = b"".join(stderr_chunks).decode(errors="replace").strip()
+                            error = "" if proc.returncode == 0 else stderr_text or "B2F exchange failed"
+                        _poll_journal_updates(journal, emitted_inbound, emitted_status, on_inbound, on_status)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                        stderr_thread.join(timeout=2)
                 data = read_journal(journal) if journal.exists() else {"status": {}, "inbound": []}
                 if config.debug:
                     for line in data.get("trace", []):

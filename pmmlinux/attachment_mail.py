@@ -68,7 +68,7 @@ def parse_mail(raw):
             "body": text, "files": files}
 
 
-def fetch_mail(config, seen, errors=None):
+def fetch_mail(config, seen, errors=None, on_message=None):
     """Read new POP messages without issuing DELE or changing the mailbox."""
     def record_error(message):
         if errors is not None:
@@ -116,6 +116,8 @@ def fetch_mail(config, seen, errors=None):
                     record_error(f"message {number} exceeds the attachment size limit")
                     continue
                 result.append((uid, parsed))
+                if on_message is not None:
+                    on_message(uid, parsed)
             except (OSError, poplib.error_proto, ValueError) as exc:
                 record_error(f"message {number} skipped: {exc}")
                 continue
