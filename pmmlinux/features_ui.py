@@ -92,6 +92,10 @@ class FeatureMixin:
                           ("Back up database…", self.backup_database), ("Restore database…", self.restore_database),
                           ("Local housekeeping", self.local_housekeeping)]:
             mail.add_command(label=label, command=fn)
+        mail.add_separator()
+        mail.add_command(label="Purge All Mail…", command=self.purge_all_mail)
+        self._mail_menu = mail
+        self._purge_menu_index = mail.index("end")
         menu.add_cascade(label="Mail", menu=mail)
         bbs = tk.Menu(menu, tearoff=False)
         for label, fn in [("Bulletin browser", self.bulletins), ("Look up message", self.lookup_message),

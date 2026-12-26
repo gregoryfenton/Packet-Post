@@ -439,6 +439,21 @@ class Store:
             cur = self.db.execute("DELETE FROM mail WHERE folder='Trash'")
         return cur.rowcount
 
+    def purge_all_mail(self, include_seen=False):
+        """Delete all local mail, attachments, and reports while preserving settings and non-mail records."""
+        tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        counts = {"mail": 0, "attachments": 0, "mail_reports": 0, "pop_seen": 0}
+        with self.db:
+            if "attachments" in tables:
+                counts["attachments"] = self.db.execute("DELETE FROM attachments").rowcount
+            if "mail" in tables:
+                counts["mail"] = self.db.execute("DELETE FROM mail").rowcount
+            if "mail_reports" in tables:
+                counts["mail_reports"] = self.db.execute("DELETE FROM mail_reports").rowcount
+            if include_seen and "pop_seen" in tables:
+                counts["pop_seen"] = self.db.execute("DELETE FROM pop_seen").rowcount
+        return counts
+
     def import_white_pages(self, records, update_routes=False, update_details=False):
         from .whitepages import contact_address
         existing = {r["address"].split("@", 1)[0].upper(): r for r in self.records("contacts")}

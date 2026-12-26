@@ -470,6 +470,8 @@ class App(FeatureMixin):
         queued = sum(r["state"] == "Queued" for r in rows)
         other = len(rows) - queued
         self.outbox_status.set(f"Outbox: {len(rows)}" + (f" ({queued} queued, {other} other)" if rows else ""))
+        if hasattr(self, "_mail_menu") and hasattr(self, "_purge_menu_index"):
+            self._mail_menu.entryconfigure(self._purge_menu_index, state="disabled" if self.busy else "normal")
         self.root.after(1000, self.update_indicators)
 
     def change_folder(self):
@@ -1385,6 +1387,60 @@ class App(FeatureMixin):
         if r and not self.busy:
             self.store.restore(r["id"])
             self.refresh()
+
+    def purge_all_mail(self):
+        if self.busy:
+            self.status.set("Please wait for the current session to finish.")
+            return
+        total_mail = self.store.db.execute("SELECT count(*) FROM mail").fetchone()[0]
+        if not messagebox.askyesno(
+            "Purge All Mail",
+            f"Permanently delete ALL {total_mail} local message(s), attachments, and mail summaries?\n\n"
+            "Settings, contacts, templates, and profiles will be preserved.\n"
+            "Messages on the BBS are not affected.",
+            parent=self.root,
+        ):
+            return
+        backup_choice = messagebox.askyesnocancel(
+            "Back up before purging?",
+            "Save a database backup before purging all mail?",
+            parent=self.root,
+        )
+        if backup_choice is None:
+            return
+        if backup_choice:
+            path = filedialog.asksaveasfilename(
+                parent=self.root,
+                defaultextension=".sqlite3",
+                initialfile="packet-post-before-purge.sqlite3",
+            )
+            if not path:
+                return
+            try:
+                self.store.backup(path)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                messagebox.showerror("Backup database", str(exc), parent=self.root)
+                return
+        include_seen = messagebox.askyesno(
+            "Clear POP3 seen tracking?",
+            "Also clear POP3 seen-message tracking so previously fetched messages can be downloaded again?",
+            parent=self.root,
+        )
+        counts = self.store.purge_all_mail(include_seen=include_seen)
+        self.current = None
+        self.refresh()
+        if hasattr(self, "folder_buttons") and "Inbox" in self.folder_buttons:
+            self.folder_buttons["Inbox"].configure(text="Inbox")
+        if hasattr(self, "outbox_status"):
+            self.outbox_status.set("Outbox: 0")
+        summary = (
+            f"Deleted {counts['mail']} message(s), {counts['attachments']} attachment(s), "
+            f"{counts['mail_reports']} report(s)"
+            + (f", {counts['pop_seen']} POP3 seen record(s)" if include_seen else "")
+        )
+        consolelog.record(f"Purge all mail: {summary}")
+        self.store.log("Purge all mail", summary)
+        self.status.set(summary)
 
     def delete_remote(self):
         r = self.selected()

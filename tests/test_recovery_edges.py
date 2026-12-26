@@ -174,3 +174,42 @@ class RecoveryEdgeTests(unittest.TestCase):
             node_id(Config(host="  Node.Example.ORG  ", port=8010, callsign=" m0odz ")),
             "node.example.org:8010/M0ODZ",
         )
+
+    def test_purge_all_mail_preserves_settings_and_records(self):
+        self.store.save_settings({"callsign": "M0ODZ", "host": "node.example.org"})
+        self.store.save_record("contacts", name="Station", address="G1ABC", notes="Keep")
+        self.store.save_record("templates", name="Net", body="Template body")
+        self.store.save_record("profiles", name="Home", config="{}")
+        m1 = self.store.add(folder="Inbox", node="node", bid="B1", subject="In", b2f_complete=1)
+        m2 = self.store.add(folder="Sent", node="node", bid="B2", subject="Out")
+        self.store.set_attachments(m1, [("a.bin", b"123")])
+        self.store.set_attachments(m2, [("b.bin", b"456")])
+        self.store.save_mail_report({"outgoing": [m2]})
+        self.store.mark_pop("node", "uid-1")
+
+        counts = self.store.purge_all_mail(include_seen=False)
+        self.assertEqual(counts, {"mail": 2, "attachments": 2, "mail_reports": 1, "pop_seen": 0})
+        self.assertEqual(self.store.list("Inbox"), [])
+        self.assertEqual(self.store.list("Sent"), [])
+        self.assertEqual(self.store.attachment_ids(), set())
+        self.assertIsNone(self.store.latest_mail_report())
+        self.assertEqual(self.store.seen_pop("node"), {"uid-1"})
+        self.assertEqual(self.store.known_bids("node"), set())
+        self.assertEqual(self.store.settings()["callsign"], "M0ODZ")
+        self.assertEqual([r["address"] for r in self.store.records("contacts")], ["G1ABC"])
+        self.assertEqual([r["name"] for r in self.store.records("templates")], ["Net"])
+        self.assertEqual([r["name"] for r in self.store.records("profiles")], ["Home"])
+
+        # Clearing seen tracking removes pop_seen rows as well.
+        counts_with_seen = self.store.purge_all_mail(include_seen=True)
+        self.assertEqual(counts_with_seen, {"mail": 0, "attachments": 0, "mail_reports": 0, "pop_seen": 1})
+        self.assertEqual(self.store.seen_pop("node"), set())
+        self.assertEqual(self.store.settings()["callsign"], "M0ODZ")
+
+    def test_purge_all_mail_guard_when_busy(self):
+        self.store.add(folder="Inbox", subject="Keep while busy")
+        self.app.busy = True
+        self.app.status = MagicMock()
+        self.app.purge_all_mail()
+        self.assertEqual(len(self.store.list("Inbox")), 1)
+        self.assertIn("wait", self.app.status.set.call_args.args[0].lower())
