@@ -15,6 +15,16 @@ class BpqError(RuntimeError):
     pass
 
 
+def redact_secret(text, secret):
+    """Case-insensitively redact a secret value from log or error text."""
+    if text is None:
+        return ""
+    value = str(text)
+    if not secret:
+        return value
+    return re.sub(re.escape(secret), "[redacted]", value, flags=re.I)
+
+
 @dataclass
 class Config:
     host: str = "127.0.0.1"
@@ -118,8 +128,7 @@ class Terminal:
     def trace(self, direction, text):
         if not self.debug:
             return
-        if self.password:
-            text = re.sub(re.escape(self.password), "[redacted]", text, flags=re.I)
+        text = redact_secret(text, self.password)
         text = "".join(c if c in "\n\t" or c.isprintable() else "?" for c in text)
         for line in text.rstrip("\n").split("\n"):
             message = f"[PMM {direction}] {line}"

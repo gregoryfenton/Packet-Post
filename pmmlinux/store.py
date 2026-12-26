@@ -394,14 +394,21 @@ class Store:
             raise ValueError("Unknown table")
         return self.db.execute(f"SELECT * FROM {table} ORDER BY name").fetchall()
 
-    def save_record(self, table, original_name=None, **fields):
+    def save_record(self, table, original_name=None, record_id=None, **fields):
         allowed = {"contacts": {"name", "address", "notes"}, "templates": {"name", "body"},
                    "profiles": {"name", "config"}}
         if table not in allowed or not fields.keys() <= allowed[table] or "name" not in fields:
             raise ValueError("Unknown record")
         with self.db:
             keys = list(fields)
-            if original_name is not None:
+            if table == "contacts" and record_id is not None:
+                cur = self.db.execute(f"UPDATE contacts SET {','.join(k+'=?' for k in keys)} WHERE id=?",
+                                      [*fields.values(), record_id])
+                if not cur.rowcount:
+                    raise ValueError("The record no longer exists")
+            elif original_name is not None:
+                if table == "contacts":
+                    raise ValueError("Contact updates must specify record_id")
                 cur = self.db.execute(f"UPDATE {table} SET {','.join(k+'=?' for k in keys)} WHERE name=?",
                                       [*fields.values(), original_name])
                 if not cur.rowcount:
@@ -410,11 +417,16 @@ class Store:
                 self.db.execute(f"INSERT INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
                                 list(fields.values()))
 
-    def remove_record(self, table, name):
+    def remove_record(self, table, name=None, record_id=None):
         if table not in ("contacts", "templates", "profiles"):
             raise ValueError("Unknown table")
         with self.db:
-            self.db.execute(f"DELETE FROM {table} WHERE name=?", (name,))
+            if table == "contacts":
+                if record_id is None:
+                    raise ValueError("Contact removal must specify record_id")
+                self.db.execute("DELETE FROM contacts WHERE id=?", (record_id,))
+            else:
+                self.db.execute(f"DELETE FROM {table} WHERE name=?", (name,))
 
     def archive_before(self, cutoff):
         with self.db:

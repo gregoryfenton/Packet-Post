@@ -68,30 +68,57 @@ def parse_mail(raw):
             "body": text, "files": files}
 
 
-def fetch_mail(config, seen):
+def fetch_mail(config, seen, errors=None):
     """Read new POP messages without issuing DELE or changing the mailbox."""
+    def record_error(message):
+        if errors is not None:
+            errors.append(message)
+
     client = poplib.POP3(config.host, config.attachment_pop_port, timeout=config.timeout)
     try:
         client.user(config.callsign)
         client.pass_(config.password)
         _, entries, _ = client.uidl()
         result = []
+        limit_bytes = config.attachment_limit_mb * 1024 * 1024
         for entry in entries:
-            number, uid = entry.decode("ascii", "replace").split(None, 1)
+            raw_entry = entry.decode("ascii", "replace").strip()
+            fields = raw_entry.split(None, 1)
+            if len(fields) != 2:
+                record_error(f"skipped malformed UIDL entry: {raw_entry!r}")
+                continue
+            number_str, uid = fields
+            try:
+                number = int(number_str)
+            except ValueError:
+                record_error(f"skipped invalid message number in UIDL: {raw_entry!r}")
+                continue
             if uid in seen:
                 continue
-            listing = client.list(int(number))
-            raw_listing = listing[1] if isinstance(listing, tuple) else listing
-            if isinstance(raw_listing, (list, tuple)):
-                raw_listing = raw_listing[0] if raw_listing else b""
-            parts = raw_listing.decode("ascii", "replace").split()
-            if parts and int(parts[-1]) > config.attachment_limit_mb * 1024 * 1024 * 2 + 65536:
-                raise ValueError(f"POP3 message {number} exceeds the attachment size limit")
-            _, lines, _ = client.retr(int(number))
-            parsed = parse_mail(b"\r\n".join(lines) + b"\r\n")
-            if sum(len(data) for _, data in parsed["files"]) > config.attachment_limit_mb * 1024 * 1024:
-                raise ValueError(f"POP3 message {number} exceeds the attachment size limit")
-            result.append((uid, parsed))
+            try:
+                listing = client.list(number)
+                raw_listing = listing[1] if isinstance(listing, tuple) else listing
+                if isinstance(raw_listing, (list, tuple)):
+                    raw_listing = raw_listing[0] if raw_listing else b""
+                parts = raw_listing.decode("ascii", "replace").split()
+                if parts:
+                    try:
+                        size = int(parts[-1])
+                    except ValueError:
+                        record_error(f"message {number} skipped: malformed LIST size {parts[-1]!r}")
+                        continue
+                    if size > limit_bytes * 2 + 65536:
+                        record_error(f"message {number} exceeds the attachment size limit")
+                        continue
+                _, lines, _ = client.retr(number)
+                parsed = parse_mail(b"\r\n".join(lines) + b"\r\n")
+                if sum(len(data) for _, data in parsed["files"]) > limit_bytes:
+                    record_error(f"message {number} exceeds the attachment size limit")
+                    continue
+                result.append((uid, parsed))
+            except (OSError, poplib.error_proto, ValueError) as exc:
+                record_error(f"message {number} skipped: {exc}")
+                continue
         return result
     finally:
         try:

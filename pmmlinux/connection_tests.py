@@ -3,7 +3,7 @@ from dataclasses import replace
 import poplib
 import smtplib
 
-from .bpq import Session
+from .bpq import Session, redact_secret
 
 
 def test_connections(config):
@@ -14,9 +14,7 @@ def test_connections(config):
             detail = action() or "Connected"
             results.append((name, True, detail))
         except Exception as exc:
-            detail = str(exc)
-            if config.password:
-                detail = detail.replace(config.password, "[redacted]")
+            detail = redact_secret(exc, config.password)
             results.append((name, False, detail))
 
     def terminal(cfg, fbb=False):

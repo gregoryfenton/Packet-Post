@@ -13,6 +13,7 @@ doc="$stage/usr/share/doc/packet-post"
 mkdir -p "$stage/DEBIAN" "$app/b2f-helper" "$stage/usr/bin" "$stage/usr/share/applications" "$doc/licenses"
 cp -a pmmlinux "$app/"
 find "$app" -type d -name __pycache__ -prune -exec rm -rf {} +
+find "$app" -type f -name '*.bak*' -delete
 install -m 755 b2f-helper/packetpost-b2f "$app/b2f-helper/packetpost-b2f"
 install -m 755 b2f-diagnose.py "$app/b2f-diagnose.py"
 cat > "$stage/usr/bin/packet-post" <<'EOF'

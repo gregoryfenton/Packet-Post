@@ -488,7 +488,10 @@ Press Escape to cancel a dialog. Press F1 to open this guide.""", printable=Fals
             result = FieldsDialog(win, title, fields, initial).result
             if result and result.get("name") and (table != "contacts" or result.get("address")):
                 try:
-                    self.store.save_record(table, original_name=initial.get("name"), **result)
+                    if table == "contacts":
+                        self.store.save_record(table, record_id=initial.get("id"), **result)
+                    else:
+                        self.store.save_record(table, original_name=initial.get("name"), **result)
                 except (ValueError, sqlite3.IntegrityError) as exc:
                     messagebox.showerror(title, str(exc), parent=win)
                     return
@@ -497,7 +500,10 @@ Press Escape to cancel a dialog. Press F1 to open this guide.""", printable=Fals
             if tree.selection():
                 r = records[tree.selection()[0]]
                 if self.confirm_action("Remove record", f"Remove {r['name']}?", win):
-                    self.store.remove_record(table, r["name"])
+                    if table == "contacts":
+                        self.store.remove_record(table, record_id=r["id"])
+                    else:
+                        self.store.remove_record(table, r["name"])
                     refresh()
         buttons = ttk.Frame(win, padding=8)
         buttons.pack(fill="x")

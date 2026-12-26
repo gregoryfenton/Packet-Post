@@ -14,7 +14,7 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from .bpq import BpqError, Config, Connection, validate_dialogue
+from .bpq import BpqError, Config, Connection, redact_secret, validate_dialogue
 from . import APP_NAME
 from .branding import configure_identity
 from . import consolelog
@@ -95,7 +95,29 @@ def stamp():
 
 
 def node_id(cfg):
-    return f"{cfg.host}:{cfg.port}/{(cfg.username or cfg.callsign).upper()}"
+    host = (cfg.host or "").strip().lower()
+    user = (cfg.username or cfg.callsign or "").strip().upper()
+    return f"{host}:{cfg.port}/{user}"
+
+
+def validate_connection_settings(values, b2f_target="", b2f_port=8011):
+    d = {k: (v.strip() if k in ("host", "callsign", "username", "bbs_command") and isinstance(v, str) else v)
+         for k, v in values.items()}
+    d["port"] = int(d["port"])
+    d["timeout"] = float(d["timeout"])
+    if not 1 <= d["port"] <= 65535 or not 1 <= d["timeout"] <= 300:
+        raise ValueError("Check the port and timeout")
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,16}", d["callsign"]) or not d["host"]:
+        raise ValueError("Enter a host and callsign")
+    if any(c in d["password"] for c in "\r\n"):
+        raise ValueError("Password must be one line")
+    if d["username"] and not re.fullmatch(r"[A-Za-z0-9-]{1,32}", d["username"]):
+        raise ValueError("Enter a single login name")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", d["bbs_command"]):
+        raise ValueError("Enter a single BBS command")
+    if b2f_target and d["port"] == b2f_port:
+        raise ValueError("The terminal and raw FBB ports must be different.")
+    return d
 
 
 def validate_message(kind, to, subject, body, end_message="/EX"):
@@ -268,10 +290,10 @@ class App(FeatureMixin):
         for k in stale_keys:
             settings.pop(k, None)
         self.config = Config(**settings)
-        self.recover_b2f()
-        self.connection = Connection()
         consolelog.configure()
         consolelog.record("Packet Post started")
+        self.recover_b2f()
+        self.connection = Connection()
         self.results = queue.Queue()
         self.busy = False
         self.closing = False
@@ -902,18 +924,21 @@ class App(FeatureMixin):
             if operation == "B2F exchange" and isinstance(result, dict) and not operation_error:
                 if any(status != "sent" for status in result.get("status", {}).values()):
                     operation_error = "Some messages were not confirmed sent"
-            consolelog.record(f"{operation}: failed — {operation_error}" if operation_error else f"{operation}: completed")
-            self.store.log(operation, operation_error or "Completed")
+            secret = getattr(getattr(self, "config", None), "password", "")
+            safe_error = redact_secret(operation_error, secret) if operation_error else None
+            consolelog.record(f"{operation}: failed — {safe_error}" if safe_error else f"{operation}: completed")
+            self.store.log(operation, safe_error or "Completed")
             self.status.set(f"{operation} failed" if operation_error else f"{operation} complete")
             original_done(result, error)
         self.status.set(f"{operation} in progress…" if self.connection.session else "Connecting to LinBPQ…")
         self.connection_status.set("B2F · connecting" if self.active_transport == "B2F" else
                                    "Connected · working" if self.connection.session else "Connecting / busy")
         def worker():
+            secret = getattr(getattr(self, "config", None), "password", "")
             try:
                 self.results.put((done, work(), None))
             except Exception as exc:
-                self.results.put((done, None, str(exc)))
+                self.results.put((done, None, redact_secret(exc, secret)))
         threading.Thread(target=worker, daemon=True).start()
         return True
 
@@ -968,19 +993,11 @@ class App(FeatureMixin):
                    command=lambda: self.dialogue_settings(win, advanced)).grid(row=16, column=1, sticky="w", padx=8, pady=6)
         def save():
             try:
-                d = {k: v.get() for k, v in values.items()}
-                d["port"] = int(d["port"])
-                d["timeout"] = float(d["timeout"])
-                if not 1 <= d["port"] <= 65535 or not 1 <= d["timeout"] <= 300:
-                    raise ValueError("Check the port and timeout")
-                if not re.fullmatch(r"[A-Za-z0-9-]{1,16}", d["callsign"]) or not d["host"]:
-                    raise ValueError("Enter a host and callsign")
-                if any(c in d["password"] for c in "\r\n"):
-                    raise ValueError("Password must be one line")
-                if d["username"] and not re.fullmatch(r"[A-Za-z0-9-]{1,32}", d["username"]):
-                    raise ValueError("Enter a single login name")
-                if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", d["bbs_command"]):
-                    raise ValueError("Enter a single BBS command")
+                d = validate_connection_settings(
+                    {k: v.get() for k, v in values.items()},
+                    b2f_target=self.config.b2f_target,
+                    b2f_port=self.config.b2f_port,
+                )
                 validate_dialogue({**d, **advanced})
                 self.config = Config(**{**asdict(self.config), **d, **advanced, "via_node": via.get(),
                                         "debug": debug.get(), "remember_password": remember.get(),
@@ -1073,8 +1090,10 @@ class App(FeatureMixin):
                         errors.append(f"#{num}: {exc}")
             pop_items = []
             if cfg.attachment_pop_enabled:
+                pop_errors = []
                 try:
-                    pop_items = attachment_mail.fetch_mail(cfg, seen)
+                    pop_items = attachment_mail.fetch_mail(cfg, seen, errors=pop_errors)
+                    errors.extend(f"POP3 attachments: {msg}" for msg in pop_errors)
                 except Exception as exc:
                     errors.append(f"POP3 attachments: {exc}")
             return items, errors, skipped, pop_items
@@ -1469,33 +1488,40 @@ class App(FeatureMixin):
         received = 0
         for m in messages:
             files = m.get("files") or []
-            existing = self.store.find_b2f_bid(node, m["mid"]) if m.get("mid") else None
+            mid_val = m.get("mid") or ""
+            sender = m.get("sender") or ""
+            recipient = m.get("recipient") or ""
+            subject = m.get("subject") or ""
+            body = m.get("body") or ""
+            date = m.get("date") or ""
+            kind = m.get("kind") or "P"
+            existing = self.store.find_b2f_bid(node, mid_val) if mid_val else None
             if not existing:
                 candidates = [
                     r for folder in ("Inbox", "Archive", "Trash") for r in self.store.list(folder)
                     if r["node"].casefold() == node.casefold()
-                    and r["subject"] == m["subject"]
-                    and r["sender"].casefold() == m["sender"].casefold()
+                    and r["subject"] == subject
+                    and r["sender"].casefold() == sender.casefold()
                 ]
                 existing = candidates[0] if candidates else None
             if existing:
                 patch = {"b2f_complete": 1}
-                if m.get("body"):
-                    patch["body"] = m["body"]
+                if body:
+                    patch["body"] = body
                 self.store.update(existing["id"], **patch)
                 if files:
                     self.store.set_attachments(existing["id"], files)
-                consolelog.record(f"B2F import: linked {len(files)} file(s) to existing #{existing['id']} ({m.get('mid')})")
+                consolelog.record(f"B2F import: linked {len(files)} file(s) to existing #{existing['id']} ({mid_val})")
                 continue
             mid = self.store.add(
-                folder="Inbox", node=node, bid=m["mid"], kind=m["kind"],
-                sender=m["sender"], recipient=m["recipient"], subject=m["subject"],
-                body=m["body"], date=m["date"], unread=1,
+                folder="Inbox", node=node, bid=mid_val, kind=kind,
+                sender=sender, recipient=recipient, subject=subject,
+                body=body, date=date, unread=1,
             )
             if files:
                 self.store.set_attachments(mid, files)
             self.store.update(mid, b2f_complete=1)
-            consolelog.record(f"B2F import: added #{mid} with {len(files)} file(s) ({m.get('mid')})")
+            consolelog.record(f"B2F import: added #{mid} with {len(files)} file(s) ({mid_val})")
             received += 1
         return received
 

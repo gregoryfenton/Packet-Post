@@ -44,6 +44,27 @@ class AttachmentTests(unittest.TestCase):
         pop.dele.assert_not_called()
         pop.quit.assert_called_once()
 
+    @patch("pmmlinux.attachment_mail.poplib.POP3")
+    def test_pop_skips_malformed_and_oversized_and_continues(self, pop_class):
+        good_msg, _ = build_message("G4ABC", "P", "M0ODZ", "Good", "Body", [("ok.bin", b"ok")])
+        pop = pop_class.return_value
+        pop.uidl.return_value = (b"+OK", [b"malformed-entry", b"1 oversized", b"2 badlist", b"3 good"], 0)
+        pop.list.side_effect = [
+            b"+OK 1 99999999",
+            b"+OK 2 notanumber",
+            b"+OK 3 500",
+        ]
+        pop.retr.return_value = (b"+OK", good_msg.as_bytes().splitlines(), 500)
+        errors = []
+        result = fetch_mail(Config(callsign="M0ODZ", attachment_limit_mb=1), set(), errors=errors)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0][0], "good")
+        self.assertEqual(result[0][1]["files"], [("ok.bin", b"ok")])
+        self.assertEqual(len(errors), 3)
+        pop.retr.assert_called_once_with(3)
+        pop.dele.assert_not_called()
+        pop.quit.assert_called_once()
+
     def test_attachment_storage_and_cleanup(self):
         with tempfile.TemporaryDirectory() as d:
             store = Store(Path(d) / "mail.db")

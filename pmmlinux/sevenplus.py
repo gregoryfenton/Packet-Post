@@ -8,7 +8,11 @@ _SEVENPLUS_SUBJ = re.compile(
     re.I,
 )
 _GENERIC_SUBJ = re.compile(
-    r"^(?P<prefix>.*?)\s*[\[(]?(?P<part>\d+)\s*/\s*(?P<total>\d+)[\])]?\s*$",
+    r"^(?P<prefix>.*?)\s*(?:"
+    r"\((?P<pa_part>\d+)\s*/\s*(?P<pa_total>\d+)\)"
+    r"|\[(?P<br_part>\d+)\s*/\s*(?P<br_total>\d+)\]"
+    r"|(?:part|pt\.?)\s*(?P<kw_part>\d+)\s*(?:/|of)\s*(?P<kw_total>\d+)"
+    r")\s*$",
     re.I,
 )
 
@@ -48,8 +52,8 @@ def parse_part_info(subject):
     m = _GENERIC_SUBJ.match(s)
     if m:
         prefix = m.group("prefix").strip()
-        part = int(m.group("part"))
-        total = int(m.group("total"))
+        part = int(m.group("pa_part") or m.group("br_part") or m.group("kw_part"))
+        total = int(m.group("pa_total") or m.group("br_total") or m.group("kw_total"))
         if prefix and 1 <= part <= total and total >= 2:
             clean = re.sub(r"[^A-Za-z0-9._-]+", "_", prefix).strip("_") or "multipart.txt"
             return (f"gen:{prefix.casefold()}:{total}", clean, part, total, False)
@@ -89,10 +93,11 @@ def find_group_for_row(rows, target_row):
     return group_bulletins(rows).get(full_key)
 
 
-def _decode_7plus_line(line):
+def _decode_7plus_line_checked(line):
     """
     Decode one 69-char 7PLUS v2.x line (16 x 4 base-216 chars = 16 x 31-bit words = 62 bytes,
     plus 5 trailing line-number/CRC chars).
+    Returns (decoded_bytes, line_no_or_none, checksum_ok) or None if the data chars are invalid.
     """
     if len(line) < 64:
         return None
@@ -115,7 +120,63 @@ def _decode_7plus_line(line):
             bitcnt -= 8
             out.append((bitbuf >> bitcnt) & 0xFF)
             bitbuf &= (1 << bitcnt) - 1
-    return bytes(out)
+
+    if len(line) < 69:
+        return bytes(out), None, False
+    tail_val = 0
+    for ch in reversed(line[64:69]):
+        v = _7P_MAP.get(ch)
+        if v is None:
+            return bytes(out), None, False
+        tail_val = tail_val * 216 + v
+    line_no = (tail_val >> 14) & 0xFFFF
+    expected_csum = tail_val & 0x3FFF
+    csum = 0
+    for b in out:
+        csum = ((csum << 1) | ((csum >> 13) & 1)) & 0x3FFF
+        csum = (csum + b) & 0x3FFF
+    return bytes(out), line_no, (csum == expected_csum)
+
+
+def _decode_7plus_line(line):
+    """
+    Decode one 69-char 7PLUS v2.x line (16 x 4 base-216 chars = 16 x 31-bit words = 62 bytes,
+    plus 5 trailing line-number/CRC chars).
+    """
+    result = _decode_7plus_line_checked(line)
+    return result[0] if result is not None else None
+
+
+def _looks_like_base64_lines(all_lines):
+    """Return candidate Base64 lines only when they strongly resemble encoded payload."""
+    b64_re = re.compile(r"^[A-Za-z0-9+/]+[=]{0,2}$")
+    hex_re = re.compile(r"^[0-9A-Fa-f]+$")
+    candidates = []
+    for raw in all_lines:
+        s = raw.strip()
+        if len(s) < 20 or len(s) % 4 != 0:
+            continue
+        if not b64_re.fullmatch(s):
+            continue
+        if hex_re.fullmatch(s) or s.isalpha() and (s.isupper() or s.islower()):
+            continue
+        candidates.append(s)
+    if not candidates:
+        return []
+    joined = "".join(candidates)
+    has_mixed_classes = (
+        any(c.islower() for c in joined) and any(c.isupper() for c in joined)
+        or any(c.isdigit() for c in joined) and any(c.isalpha() for c in joined)
+        or any(c in "+/=" for c in joined)
+    )
+    if not has_mixed_classes:
+        return []
+    if len(candidates) >= 2:
+        return candidates
+    only = candidates[0]
+    if len(only) >= 24 and (only.endswith("=") or "+" in only or "/" in only):
+        return candidates
+    return []
 
 
 def decode_7plus(bodies):
@@ -133,7 +194,9 @@ def decode_7plus(bodies):
     out = bytearray()
     found_7p = False
     had_replacement = False
-    pending = ""
+    expected_line_no = 0
+    bad_checksum_lines = 0
+    bad_lineno_lines = 0
 
     header_re = re.compile(
         r"^go_7\+\.?\s*\d+\s+of\s+\d+\s+(?P<name>\S+)\s+(?P<size>\d+)\b", re.I
@@ -147,7 +210,7 @@ def decode_7plus(bodies):
         if hm:
             found_7p = True
             in_block = True
-            pending = ""
+            expected_line_no = 0
             if not filename:
                 filename = hm.group("name").strip()
             if declared_size is None:
@@ -155,7 +218,6 @@ def decode_7plus(bodies):
             continue
         if sline.lower().startswith("stop_7+"):
             in_block = False
-            pending = ""
             continue
         if not in_block:
             continue
@@ -163,10 +225,14 @@ def decode_7plus(bodies):
         if "\ufffd" in raw_line:
             had_replacement = True
 
-        line = raw_line
-
-        chunk = _decode_7plus_line(line)
-        if chunk is not None:
+        result = _decode_7plus_line_checked(raw_line)
+        if result is not None:
+            chunk, line_no, checksum_ok = result
+            if not checksum_ok:
+                bad_checksum_lines += 1
+            elif line_no is not None and line_no != expected_line_no:
+                bad_lineno_lines += 1
+            expected_line_no += 1
             out.extend(chunk)
 
     warnings = []
@@ -174,6 +240,14 @@ def decode_7plus(bodies):
         if had_replacement:
             warnings.append(
                 "Some high-ASCII 7PLUS bytes were replaced with U+FFFD."
+            )
+        if bad_checksum_lines:
+            warnings.append(
+                f"{bad_checksum_lines} 7PLUS line(s) failed trailing checksum verification."
+            )
+        if bad_lineno_lines:
+            warnings.append(
+                f"{bad_lineno_lines} 7PLUS line(s) had unexpected line numbers."
             )
         if declared_size is not None:
             if len(out) < declared_size:
@@ -185,14 +259,10 @@ def decode_7plus(bodies):
         return filename or "decoded.bin", bytes(out), warnings
 
     # Fallback 1: try Base64 payload across parts
-    b64_lines = [
-        l.strip()
-        for l in all_lines
-        if re.fullmatch(r"[A-Za-z0-9+/=]{16,}", l.strip())
-    ]
+    b64_lines = _looks_like_base64_lines(all_lines)
     if b64_lines:
         try:
-            data = base64.b64decode("".join(b64_lines), validate=False)
+            data = base64.b64decode("".join(b64_lines), validate=True)
             if data:
                 warnings.append("Decoded as multi-part Base64 (no go_7+ header found).")
                 return "decoded.bin", data, warnings

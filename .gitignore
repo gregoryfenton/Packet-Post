@@ -9,5 +9,6 @@ backups/
 /info.txt
 *.sqlite3
 *.sqlite3-*
+*.bak*
 
 b2f-helper/packetpost-b2f

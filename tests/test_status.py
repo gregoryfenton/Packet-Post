@@ -78,3 +78,46 @@ class StatusTests(unittest.TestCase):
         callback(result, error)
         self.assertEqual(app.status.set.call_args.args[0], "BBS information failed")
         done.assert_called_once_with(None, "timeout")
+
+    def test_run_redacts_plain_and_mixed_case_password(self):
+        app = App.__new__(App)
+        app.busy = False
+        app.config = Config(password="S3cr3tPass")
+        app.connection = SimpleNamespace(session=None)
+        app.status, app.connection_status, app.store = Mock(), Mock(), Mock()
+        app.results = queue.Queue()
+        done = Mock()
+        def fail():
+            raise ValueError("login failed: S3cr3tPass / s3cr3tpass")
+        with patch("pmmlinux.app.threading.Thread") as thread, patch("pmmlinux.app.consolelog.record") as log:
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            app.run(fail, done, "Receive")
+            callback, result, error = app.results.get_nowait()
+            callback(result, error)
+        logged = " ".join(str(call.args[0]) for call in log.call_args_list)
+        store_err = app.store.log.call_args.args[1]
+        self.assertNotIn("S3cr3tPass", logged)
+        self.assertNotIn("s3cr3tpass", logged)
+        self.assertNotIn("S3cr3tPass", store_err)
+        self.assertNotIn("s3cr3tpass", store_err)
+        self.assertIn("[redacted]", store_err)
+        self.assertNotIn("S3cr3tPass", error)
+
+    def test_run_redacts_password_in_b2f_result_error(self):
+        app = App.__new__(App)
+        app.busy = False
+        app.config = Config(password="MySecret")
+        app.connection = SimpleNamespace(session=None)
+        app.status, app.connection_status, app.store = Mock(), Mock(), Mock()
+        app.results = queue.Queue()
+        done = Mock()
+        with patch("pmmlinux.app.threading.Thread") as thread, patch("pmmlinux.app.consolelog.record") as log:
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            app.run(lambda: {"error": "bad mysecret reply", "status": {}}, done, "B2F exchange")
+            callback, result, error = app.results.get_nowait()
+            callback(result, error)
+        logged = " ".join(str(call.args[0]) for call in log.call_args_list)
+        store_err = app.store.log.call_args.args[1]
+        self.assertNotIn("mysecret", logged.lower())
+        self.assertNotIn("mysecret", store_err.lower())
+        self.assertIn("[redacted]", store_err)

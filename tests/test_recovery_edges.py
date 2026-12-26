@@ -1,10 +1,14 @@
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
-from pmmlinux.app import App
+from pmmlinux import consolelog
+from pmmlinux.app import App, node_id, validate_connection_settings
+from pmmlinux.bpq import Config
 from pmmlinux.mail_report import MailReport
 from pmmlinux.store import Store
 from pmmlinux.whitepages import parse_white_pages
@@ -52,10 +56,25 @@ class RecoveryEdgeTests(unittest.TestCase):
 
     def test_sent_bid_is_not_imported_twice(self):
         mid = self.store.add(folder="Sent", node="node", bid="ABC", body="original")
-        self.app.import_b2f_messages("node", [{"mid": "ABC", "body": "complete", "files": [("a", b"x")]}])
-        self.assertEqual(self.store.get(mid)["folder"], "Sent")
-        self.assertEqual(self.store.get(mid)["body"], "complete")
-        self.assertFalse(self.store.list("Inbox"))
+        self.app.import_b2f_messages("node", [{
+            "mid": "ABC",
+            "kind": "P",
+            "sender": "M0ODZ",
+            "recipient": "M0ODZ",
+            "subject": "Self test",
+            "body": "complete",
+            "date": "2026-12-26T12:00:00Z",
+            "files": [("a", b"x")],
+        }])
+        sent = self.store.get(mid)
+        self.assertEqual(sent["folder"], "Sent")
+        self.assertEqual(sent["body"], "original")
+        self.assertEqual(self.store.attachments(mid), [])
+        inbox = self.store.list("Inbox")
+        self.assertEqual(len(inbox), 1)
+        self.assertEqual(inbox[0]["bid"], "ABC")
+        self.assertEqual(inbox[0]["body"], "complete")
+        self.assertEqual(self.store.attachments(inbox[0]["id"])[0]["data"], b"x")
 
     def test_report_tracks_reconciliation(self):
         mid = self.store.add(folder="Outbox", state="Unconfirmed")
@@ -78,3 +97,80 @@ class RecoveryEdgeTests(unittest.TestCase):
         rows = parse_white_pages("SPECIAL GB7ODZ Greg 12345 Salem, OR")
         self.assertEqual(rows[0]["call"], "SPECIAL")
         self.assertEqual(rows[0]["qth"], "Salem, OR")
+
+    def test_duplicate_name_contacts_use_record_id(self):
+        self.store.save_record("contacts", name="Alex", address="G1ABC", notes="first")
+        self.store.save_record("contacts", name="Alex", address="G2DEF", notes="second")
+        rows = {r["address"]: dict(r) for r in self.store.records("contacts")}
+        self.assertEqual(len(rows), 2)
+        with self.assertRaises(ValueError):
+            self.store.save_record("contacts", original_name="Alex", name="Alex", address="G1ABC", notes="bad")
+        with self.assertRaises(ValueError):
+            self.store.remove_record("contacts", "Alex")
+        self.store.save_record("contacts", record_id=rows["G1ABC"]["id"], name="Alex", address="G1ABC", notes="edited")
+        after_edit = {r["address"]: r["notes"] for r in self.store.records("contacts")}
+        self.assertEqual(after_edit, {"G1ABC": "edited", "G2DEF": "second"})
+        self.store.remove_record("contacts", record_id=rows["G1ABC"]["id"])
+        after_remove = [r["address"] for r in self.store.records("contacts")]
+        self.assertEqual(after_remove, ["G2DEF"])
+
+    def test_startup_recovery_logs_after_consolelog_configure(self):
+        directory = self.root / "b2f-recovery" / "exchange-startup"
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(json.dumps({"node": "node", "outgoing": []}))
+        (directory / "journal.json").write_text(json.dumps({
+            "status": {},
+            "inbound": [{
+                "mid": "START1", "kind": "P", "sender": "G4ABC", "recipient": "M0ODZ",
+                "subject": "Recovered", "body": "Hello", "date": "today", "files": [],
+            }],
+        }))
+        order = []
+        orig_configure = consolelog.configure
+        orig_recover = App.recover_b2f
+        def track_configure():
+            order.append("configure")
+            return orig_configure()
+        def track_recover(self_app):
+            order.append("recover")
+            return orig_recover(self_app)
+        class StopInit(Exception):
+            pass
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}), \
+             patch("pmmlinux.app.consolelog.configure", side_effect=track_configure), \
+             patch.object(App, "recover_b2f", autospec=True, side_effect=track_recover), \
+             patch("pmmlinux.app.Connection", side_effect=StopInit):
+            with self.assertRaises(StopInit):
+                App(MagicMock(), self.store)
+            log_text = consolelog.tail(consolelog.log_path)
+        for handler in list(consolelog.logger.handlers):
+            consolelog.logger.removeHandler(handler)
+            handler.close()
+        self.assertEqual(order, ["configure", "recover"])
+        self.assertIn("B2F import: added", log_text)
+        self.assertIn("START1", log_text)
+
+    def test_settings_validation_strips_host_and_checks_fbb_port(self):
+        base = {
+            "host": "  Node.Example.ORG  ",
+            "port": "8010",
+            "callsign": " m0odz ",
+            "username": " greg ",
+            "bbs_command": " BBS ",
+            "password": "secret",
+            "timeout": "20",
+        }
+        cleaned = validate_connection_settings(base, b2f_target="GB7ODZ", b2f_port=8011)
+        self.assertEqual(cleaned["host"], "Node.Example.ORG")
+        self.assertEqual(cleaned["callsign"], "m0odz")
+        self.assertEqual(cleaned["username"], "greg")
+        self.assertEqual(cleaned["bbs_command"], "BBS")
+        self.assertEqual(cleaned["port"], 8010)
+        with self.assertRaisesRegex(ValueError, "different"):
+            validate_connection_settings({**base, "port": "8011"}, b2f_target="GB7ODZ", b2f_port=8011)
+        allowed = validate_connection_settings({**base, "port": "8011"}, b2f_target="", b2f_port=8011)
+        self.assertEqual(allowed["port"], 8011)
+        self.assertEqual(
+            node_id(Config(host="  Node.Example.ORG  ", port=8010, callsign=" m0odz ")),
+            "node.example.org:8010/M0ODZ",
+        )

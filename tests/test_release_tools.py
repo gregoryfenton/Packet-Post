@@ -1,3 +1,4 @@
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -18,12 +19,24 @@ class ReleaseToolsTests(unittest.TestCase):
             self.assertIn(line, text)
 
     def test_connection_tests_continue_and_hide_password(self):
-        cfg = Config(callsign="M0ODZ", password="secret", b2f_target="GB7ODZ")
+        cfg = Config(callsign="M0ODZ", password="Secret", b2f_target="GB7ODZ")
         with patch("pmmlinux.connection_tests.Session") as session:
-            session.return_value.__enter__.side_effect = [RuntimeError("bad secret"),
+            session.return_value.__enter__.side_effect = [RuntimeError("bad secret and Secret"),
                                                           type("BBS", (), {"bbs_name": "GB7ODZ"})()]
             results = run_connection_tests(cfg)
         self.assertFalse(results[0][1])
-        self.assertNotIn("secret", results[0][2])
+        self.assertNotIn("secret", results[0][2].lower())
+        self.assertIn("[redacted]", results[0][2])
         self.assertTrue(results[1][1])
         self.assertEqual(len(results), 2)
+
+    def test_packaging_excludes_bak_files(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn("*.bak*", (root / ".gitignore").read_text(encoding="utf-8"))
+        self.assertIn("*.bak*", (root / "build-deb.sh").read_text(encoding="utf-8"))
+        self.assertIn("--exclude='*.bak*'", (root / "deploy.sh").read_text(encoding="utf-8"))
+
+    def test_no_bak_files_in_package(self):
+        pkg_dir = Path(__file__).resolve().parents[1] / "pmmlinux"
+        bak_files = sorted(str(p.relative_to(pkg_dir.parent)) for p in pkg_dir.rglob("*.bak*"))
+        self.assertEqual(bak_files, [], f"Unexpected backup files in pmmlinux/: {bak_files}")

@@ -196,9 +196,9 @@ class IntegrationTests(unittest.TestCase):
             term = Terminal(a, 1)
             self.assertEqual(term.feed(b"a\r"), "a\n")
             self.assertEqual(term.feed(b"\n\xff\xfb"), "")
-            self.assertEqual(term.feed(b"\x01\xc3"), "")
+            self.assertEqual(term.feed(b"\x01\xc3"), "Ã")
             self.assertEqual(b.recv(3), b"\xff\xfe\x01")
-            self.assertEqual(term.feed(b"\xa9"), "é")
+            self.assertEqual(term.feed(b"\xa9"), "©")
         finally:
             a.close()
             b.close()

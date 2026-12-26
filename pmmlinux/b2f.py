@@ -12,7 +12,7 @@ import sys
 import tempfile
 import uuid
 
-from .bpq import BpqError, Session
+from .bpq import BpqError, Session, redact_secret
 from . import consolelog
 
 
@@ -123,14 +123,11 @@ def exchange(config, messages, seen, on_start=lambda: None, recovery_root=None, 
                 data = read_journal(journal) if journal.exists() else {"status": {}, "inbound": []}
                 if config.debug:
                     for line in data.get("trace", []):
-                        if config.password:
-                            line = line.replace(config.password, "[redacted]")
+                        line = redact_secret(line, config.password)
                         message = f"[PMM B2F] {line}"
                         print(message, file=sys.stderr, flush=True)
                         consolelog.record(message)
-                err = data.get("error") or error
-                if config.password and err:
-                    err = err.replace(config.password, "[redacted]")
+                err = redact_secret(data.get("error") or error, config.password)
                 data["error"] = err
                 if "Invalid Binary Message Format (Invalid Block Type)" in data["error"]:
                     data["error"] += (". The BBS rejected the binary transfer after accepting the proposal. "

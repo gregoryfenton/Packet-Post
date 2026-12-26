@@ -97,7 +97,7 @@ if [[ -x $source_dir/b2f-helper/packetpost-b2f && $(uname -s) == Linux ]]; then
         echo "Including the locally built B2F helper."
     fi
 fi
-tar -C "$source_dir" --exclude='__pycache__' --exclude='*.pyc' \
+tar -C "$source_dir" --exclude='__pycache__' --exclude='*.pyc' --exclude='*.bak*' \
     "${helper_exclude[@]}" -cf - pmmlinux tests b2f-helper licenses docs scripts pyproject.toml README.md CHANGELOG.md RELEASE.md LICENSE AGENTS.md backup-project.py build-deb.sh b2f-diagnose.py deploy.sh run.sh install-desktop.sh .gitignore |
     "${ssh_command[@]}" "cat > '$archive'"
 if "${ssh_command[@]}" "mkdir -p -- '$destination' 2>/dev/null && test -w '$destination'"; then
