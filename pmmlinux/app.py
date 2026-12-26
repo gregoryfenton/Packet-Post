@@ -152,6 +152,83 @@ def _kind_label(kind):
     return {"P": "Private", "B": "Bulletin", "T": "Traffic"}.get((kind or "P").upper(), kind or "P")
 
 
+
+def bind_standard_text_shortcuts(root):
+    """Enable standard Ctrl-A/C/X/V/Z/Y shortcuts across all Tk/ttk text widgets."""
+    try:
+        def select_all(event):
+            w = event.widget
+            try:
+                if isinstance(w, tk.Text):
+                    w.tag_add("sel", "1.0", "end-1c")
+                    w.mark_set("insert", "end-1c")
+                    w.see("insert")
+                else:
+                    w.selection_range(0, "end")
+                    w.icursor("end")
+            except Exception as exc:
+                print(f"[ui] select_all error: {exc}")
+            return "break"
+
+        def copy_text(event):
+            try:
+                event.widget.event_generate("<<Copy>>")
+            except Exception as exc:
+                print(f"[ui] copy error: {exc}")
+            return "break"
+
+        def cut_text(event):
+            w = event.widget
+            try:
+                if str(w.cget("state")) in ("normal", ""):
+                    w.event_generate("<<Cut>>")
+            except Exception as exc:
+                print(f"[ui] cut error: {exc}")
+            return "break"
+
+        def paste_text(event):
+            w = event.widget
+            try:
+                if str(w.cget("state")) in ("normal", ""):
+                    w.event_generate("<<Paste>>")
+            except Exception as exc:
+                print(f"[ui] paste error: {exc}")
+            return "break"
+
+        def undo_text(event):
+            w = event.widget
+            try:
+                if str(w.cget("state")) in ("normal", ""):
+                    w.event_generate("<<Undo>>")
+            except Exception:
+                pass
+            return "break"
+
+        def redo_text(event):
+            w = event.widget
+            try:
+                if str(w.cget("state")) in ("normal", ""):
+                    w.event_generate("<<Redo>>")
+            except Exception:
+                pass
+            return "break"
+
+        for cls in ("Text", "Entry", "TEntry", "TCombobox"):
+            for key in ("<Control-a>", "<Control-A>"):
+                root.bind_class(cls, key, select_all)
+            for key in ("<Control-c>", "<Control-C>"):
+                root.bind_class(cls, key, copy_text)
+            for key in ("<Control-x>", "<Control-X>"):
+                root.bind_class(cls, key, cut_text)
+            for key in ("<Control-v>", "<Control-V>"):
+                root.bind_class(cls, key, paste_text)
+            for key in ("<Control-z>", "<Control-Z>"):
+                root.bind_class(cls, key, undo_text)
+            for key in ("<Control-y>", "<Control-Y>", "<Control-Shift-z>", "<Control-Shift-Z>"):
+                root.bind_class(cls, key, redo_text)
+    except Exception as exc:
+        print(f"[ui] Failed to bind standard text shortcuts: {exc}")
+
 class ExitOutboxDialog(simpledialog.Dialog):
     def __init__(self, parent, queued, other):
         self.queued, self.other = queued, other
@@ -216,6 +293,7 @@ class App(FeatureMixin):
         }
         root.title(f"{APP_NAME} — Packet Mail")
         configure_identity(root)
+        bind_standard_text_shortcuts(root)
         root.geometry("980x660")
         root.minsize(700, 450)
         bar = ttk.Frame(root, padding=8)
