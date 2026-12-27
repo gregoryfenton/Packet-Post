@@ -1205,7 +1205,11 @@ class App(FeatureMixin):
             while True:
                 done, result, error = self.results.get_nowait()
                 self.busy = False
-                done(result, error)
+                try:
+                    done(result, error)
+                except Exception as exc:
+                    consolelog.record(f"Poll callback error: {exc}")
+                    self.status.set(f"Error: {exc}")
                 if self.closing:
                     return
         except queue.Empty:
@@ -1747,7 +1751,13 @@ class App(FeatureMixin):
             "Also clear POP3 seen-message tracking so previously fetched messages can be downloaded again?",
             parent=self.root,
         )
-        counts = self.store.purge_all_mail(include_seen=include_seen)
+        try:
+            counts = self.store.purge_all_mail(include_seen=include_seen)
+        except sqlite3.Error as exc:
+            consolelog.record(f"Purge all mail failed: {exc}")
+            self.status.set(f"Purge failed: {exc}")
+            messagebox.showerror("Purge All Mail", str(exc), parent=self.root)
+            return
         self.current = None
         self.refresh()
         if hasattr(self, "folder_buttons") and "Inbox" in self.folder_buttons:

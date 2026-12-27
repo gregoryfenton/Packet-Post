@@ -206,6 +206,22 @@ class RecoveryEdgeTests(unittest.TestCase):
         self.assertEqual(self.store.seen_pop("node"), set())
         self.assertEqual(self.store.settings()["callsign"], "M0ODZ")
 
+    def test_purge_all_mail_sqlite_error_shows_dialog(self):
+        import sqlite3
+        from unittest.mock import patch
+        self.store.add(folder="Inbox", subject="Keep on error")
+        self.app.busy = False
+        self.app.root = None
+        self.app.status = MagicMock()
+        with patch("tkinter.messagebox.askyesno", side_effect=[True, True]), \
+             patch("tkinter.messagebox.askyesnocancel", return_value=False), \
+             patch("tkinter.messagebox.showerror") as err_mock, \
+             patch.object(self.store, "purge_all_mail", side_effect=sqlite3.OperationalError("database is locked")):
+            self.app.purge_all_mail()
+        self.assertEqual(len(self.store.list("Inbox")), 1)
+        err_mock.assert_called_once()
+        self.assertIn("database is locked", self.app.status.set.call_args.args[0])
+
     def test_purge_all_mail_guard_when_busy(self):
         self.store.add(folder="Inbox", subject="Keep while busy")
         self.app.busy = True
