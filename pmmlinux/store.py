@@ -323,6 +323,8 @@ class Store:
             print(f"[store] Failed to set raw_body for mail_id={mail_id}: {exc}")
 
     def update(self, id, **fields):
+        if not fields:
+            return
         with self.db:
             self.db.execute(f"UPDATE mail SET {','.join(k+'=?' for k in fields)} WHERE id=?",
                             [*fields.values(), id])

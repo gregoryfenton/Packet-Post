@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
+	"strings"
 	"testing"
 	"time"
 
@@ -139,6 +140,19 @@ func TestB2FExchange(t *testing.T) {
 	for _, m := range req.Outbound {
 		if journal.Status[m.MID] != "sent" {
 			t.Fatalf("message not sent: %s", m.MID)
+		}
+	}
+}
+
+func TestControlTraceRedactsPayloads(t *testing.T) {
+	trace := &controlTrace{}
+	_, _ = trace.Write([]byte("payload secret\nFC EM M0ODZ GB7ODZ 120 100 0\n"))
+	if len(trace.lines) != 1 || !strings.Contains(trace.lines[0], "FC EM") {
+		t.Fatalf("unexpected trace: %+v", trace.lines)
+	}
+	for _, line := range trace.lines {
+		if strings.Contains(line, "payload secret") {
+			t.Fatalf("leaked payload in trace: %s", line)
 		}
 	}
 }

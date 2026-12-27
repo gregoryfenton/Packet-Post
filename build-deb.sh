@@ -49,8 +49,8 @@ mkdir -p "$doc/docs"
 install -m 644 docs/packet-post-inbox.png "$doc/docs/"
 install -m 644 docs/SETUP.md "$doc/docs/"
 install -m 644 LICENSE "$doc/copyright"
-install -m 644 b2f-helper/vendor/github.com/la5nta/wl2k-go/LICENSE "$doc/licenses/wl2k-go"
-install -m 644 b2f-helper/vendor/github.com/paulrosania/go-charset/LICENSE "$doc/licenses/go-charset"
+[[ -f b2f-helper/vendor/github.com/la5nta/wl2k-go/LICENSE ]] && install -m 644 b2f-helper/vendor/github.com/la5nta/wl2k-go/LICENSE "$doc/licenses/wl2k-go"
+[[ -f b2f-helper/vendor/github.com/paulrosania/go-charset/LICENSE ]] && install -m 644 b2f-helper/vendor/github.com/paulrosania/go-charset/LICENSE "$doc/licenses/go-charset"
 install -m 644 licenses/Go-LICENSE "$doc/licenses/Go"
 cat > "$stage/DEBIAN/control" <<EOF
 Package: packet-post

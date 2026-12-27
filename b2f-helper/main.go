@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -84,11 +85,31 @@ func (b *Box) save() error {
 	if err != nil {
 		return err
 	}
-	tmp := b.path + ".tmp"
-	if err = os.WriteFile(tmp, data, 0600); err != nil {
+	dir := filepath.Dir(b.path)
+	tmpFile, err := os.CreateTemp(dir, ".journal-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, b.path)
+	tmp := tmpFile.Name()
+	if _, err = tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = tmpFile.Chmod(0600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = os.Rename(tmp, b.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 func (b *Box) Prepare() error { return nil }
 func (b *Box) GetOutbound(_ ...fbb.Address) []*fbb.Message {
@@ -127,6 +148,8 @@ func (b *Box) SetDeferred(mid string) {
 	}
 }
 func (b *Box) GetInboundAnswer(p fbb.Proposal) fbb.ProposalAnswer {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.seen[p.MID()] {
 		return fbb.Reject
 	}

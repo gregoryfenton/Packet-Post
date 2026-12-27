@@ -917,7 +917,10 @@ Press Escape to cancel a dialog. Press F1 to open this guide.""", printable=Fals
                     with self.connection.use(cfg) as session:
                         for num in ordered_nums:
                             fetched.append(session.read(num))
-                    bodies = [m["body"] for m in fetched]
+                    bodies = [
+                        (m.get("raw_body").decode("latin-1", errors="replace") if isinstance(m.get("raw_body"), (bytes, bytearray)) else m.get("body", ""))
+                        for m in fetched
+                    ]
                     decoded_name, data, warnings = decode_7plus(bodies)
                     final_name = grp.filename or decoded_name
                     return fetched, final_name, data, warnings

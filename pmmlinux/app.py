@@ -846,7 +846,12 @@ class App(FeatureMixin):
         if parse_part_info(subj) is not None:
             return True
         body = _row_field(row, "body", "")
-        return ("go_7+." in body) or bool(re.search(r"\b7\s*plus\b|\b7plus\b", subj, re.I))
+        raw_body = _row_field(row, "raw_body", "")
+        if isinstance(raw_body, (bytes, bytearray)):
+            raw_text = raw_body.decode("latin-1", errors="replace")
+        else:
+            raw_text = str(raw_body or "")
+        return ("go_7+." in body) or ("go_7+." in raw_text) or bool(re.search(r"\b7\s*plus\b|\b7plus\b", subj, re.I))
 
     def _write_7plus_temp_files(self, row):
         import os

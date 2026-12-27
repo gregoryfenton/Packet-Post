@@ -152,7 +152,6 @@ def main():
             code = proc.wait(timeout=args.timeout)
         finally:
             parent.close()
-            child.close()
             if 'proc' in locals() and proc.poll() is None:
                 proc.terminate()
                 proc.wait()

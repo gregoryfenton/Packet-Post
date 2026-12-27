@@ -23,7 +23,7 @@ _SKIP_LINE_RE = re.compile(
     r"^\s*(?:R:|@:|\$:|HEADER\b|BULLETIN\b|WP\b|de\s+[A-Z0-9-]+>)",
     re.IGNORECASE,
 )
-_CALL_RE = re.compile(r"^(?=[A-Z0-9-]{3,15}$)(?=.*[A-Z])(?=.*\d)[A-Z0-9-]+$", re.IGNORECASE)
+_CALL_RE = re.compile(r"^(?=[A-Z0-9-]{2,15}$)(?=.*[A-Z])[A-Z0-9-]+$", re.IGNORECASE)
 _HOME_RE = re.compile(r"^[A-Z0-9][A-Z0-9.#-]*$", re.IGNORECASE)
 _POSTAL_RE = re.compile(r"^(?:\d{5}(?:-\d{4})?|[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}|[A-Z]{1,2}\d{1,2})$", re.IGNORECASE)
 _NAME_RE = re.compile(r"^[A-Za-z][A-Za-z.'-]{1,24}$")
@@ -85,37 +85,47 @@ def wp_command(mode, query, config=None):
 
 def _parse_tabular_wp_line(line):
     """Fallback parser for LinBPQ interactive `I` / `I *` tabular output."""
-    parts = [p.strip() for p in re.split(r"\s{2,}", line.strip()) if p.strip()]
-    if len(parts) < 2:
-        tokens = line.strip().split()
-        if len(tokens) < 2:
-            return None
-        parts = [tokens[0], tokens[1], " ".join(tokens[2:])] if len(tokens) > 2 else tokens
+    raw_tokens = line.strip().split()
+    if len(raw_tokens) < 2:
+        return None
 
-    call = parts[0].split("/", 1)[0].upper()
+    call = raw_tokens[0].split("/", 1)[0].upper()
     if not _CALL_RE.fullmatch(call):
         return None
 
-    home_raw = parts[1].strip()
-    if home_raw.lower() == "zip":
-        return None
-    home = "" if home_raw in ("", "?", "-") else home_raw.upper()
-    if home and not _HOME_RE.fullmatch(home):
+    home_tok = raw_tokens[1].strip()
+    if home_tok.lower() == "zip":
         return None
 
-    tail = " ".join(parts[2:]).strip()
-    # Guard against malformed LinBPQ echo lines like "GB7ODZ  GB7ODZ Greg zip Greg ?"
-    if re.search(r"\bzip\b", tail, re.IGNORECASE) and ("?" in tail or tail.lower().count(call.lower()) >= 1 and not "." in home):
+    home = ""
+    rest = raw_tokens[2:]
+    looks_like_home = (
+        home_tok not in ("", "?", "-")
+        and _HOME_RE.fullmatch(home_tok)
+        and (
+            "." in home_tok
+            or "#" in home_tok
+            or (len(raw_tokens) >= 3 and not _POSTAL_RE.fullmatch(raw_tokens[2]))
+        )
+    )
+    if looks_like_home:
+        home = home_tok.upper()
+    else:
+        rest = raw_tokens[1:]
+
+    tail = " ".join(rest).strip()
+    if re.search(r"\bzip\b", tail, re.IGNORECASE) and ("?" in tail or (tail.lower().count(call.lower()) >= 1 and "." not in home)):
         return None
 
     name = ""
     postal = ""
     qth_tokens = []
 
-    if tail:
-        tokens = [t for t in tail.split() if t != "?"]
-        if tokens and _NAME_RE.fullmatch(tokens[0]) and tokens[0].lower() not in ("via", "zip"):
-            name = tokens[0]
+    if rest:
+        tokens = [t for t in rest if t != "?"]
+        is_comma_qth = len(tokens) >= 2 and tokens[0].endswith(",") and ("." in home or "#" in home)
+        if tokens and not is_comma_qth and _NAME_RE.fullmatch(tokens[0].rstrip(",")) and tokens[0].lower() not in ("via", "zip"):
+            name = tokens[0].rstrip(",")
             tokens = tokens[1:]
         if tokens and _POSTAL_RE.fullmatch(tokens[0]):
             postal = tokens[0].upper()
