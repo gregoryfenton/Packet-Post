@@ -463,7 +463,7 @@ class Store:
                 call = record["call"].upper()
                 address = contact_address(record)
                 old = existing.get(call)
-                notes = " · ".join(x for x in (record["postal"], record["qth"]) if x)
+                notes = " · ".join(x for x in (record.get("postal", ""), record.get("qth", "")) if x)
                 if old:
                     changes = {}
                     if update_routes and record["home"] and old["address"].upper() != address.upper():

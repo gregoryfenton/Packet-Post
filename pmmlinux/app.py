@@ -174,7 +174,6 @@ def _kind_label(kind):
     return {"P": "Private", "B": "Bulletin", "T": "Traffic"}.get((kind or "P").upper(), kind or "P")
 
 
-
 def bind_standard_text_shortcuts(root):
     """Enable standard Ctrl-A/C/X/V/Z/Y shortcuts across all Tk/ttk text widgets."""
     try:
@@ -250,6 +249,69 @@ def bind_standard_text_shortcuts(root):
                 root.bind_class(cls, key, redo_text)
     except Exception as exc:
         print(f"[ui] Failed to bind standard text shortcuts: {exc}")
+
+
+def _disconnect_mail_session(client, config=None, consolelog_mod=None):
+    """Disconnect after mail check and ingest complete when enabled in settings."""
+    disconnect_enabled = True
+    if config is not None:
+        if isinstance(config, dict):
+            disconnect_enabled = bool(config.get("disconnect_on_complete", True))
+        else:
+            disconnect_enabled = bool(getattr(config, "disconnect_on_complete", True))
+    if not disconnect_enabled or client is None:
+        return
+    try:
+        for attr in ("send_bye", "disconnect", "quit", "close"):
+            fn = getattr(client, attr, None)
+            if callable(fn):
+                fn()
+                break
+        conn = getattr(client, "conn", None) or getattr(client, "sock", None)
+        if conn is not None and hasattr(conn, "close"):
+            try:
+                conn.close()
+            except Exception:
+                pass
+    except Exception as exc:
+        msg = f"[MAIL] Disconnect warning: {exc}"
+        if consolelog_mod is not None and hasattr(consolelog_mod, "record"):
+            consolelog_mod.record(msg)
+        else:
+            print(msg)
+
+
+def _maybe_ingest_wp_bulletin(store, config, msg_or_id, raw_bytes=None):
+    """Safely run WP auto-import for incoming WP bulletins without breaking receive."""
+    try:
+        from .whitepages import DEFAULT_WP_PATTERN, ingest_wp_bulletin
+        if getattr(config, "auto_wp_import", True) is False:
+            return
+        if isinstance(msg_or_id, dict):
+            msg = dict(msg_or_id)
+        else:
+            msg = {}
+            if hasattr(store, "get_message"):
+                fetched = store.get_message(msg_or_id)
+                if isinstance(fetched, dict):
+                    msg.update(fetched)
+            db = getattr(store, "db", None)
+            if db is not None and not (msg.get("to") or msg.get("to_addr") or msg.get("recipient")):
+                row = db.execute(
+                    "SELECT recipient, body FROM mail WHERE id = ?",
+                    (msg_or_id,),
+                ).fetchone()
+                if row is not None:
+                    msg.setdefault("to_addr", row[0])
+                    if not msg.get("body"):
+                        msg["body"] = row[1]
+        if raw_bytes is not None and "raw_body" not in msg:
+            msg["raw_body"] = raw_bytes
+        wp_pattern = getattr(config, "wp_pattern", DEFAULT_WP_PATTERN) if config is not None else DEFAULT_WP_PATTERN
+        ingest_wp_bulletin(store, msg, pattern=wp_pattern)
+    except Exception as exc:
+        print(f"[WP] Hook error: {exc}")
+
 
 class ExitOutboxDialog(simpledialog.Dialog):
     def __init__(self, parent, queued, other):
@@ -1272,6 +1334,7 @@ class App(FeatureMixin):
             if raw_bytes is None and isinstance(m.get("body"), str):
                 raw_bytes = m["body"].encode("latin-1", errors="replace")
             self.store.set_raw_body(mail_id, raw_bytes)
+            _maybe_ingest_wp_bulletin(self.store, getattr(self, "config", None), mail_id, raw_bytes)
             self.mail_report.text_received += 1
             live_counts["text"] += 1
             self.status.set(
@@ -1298,6 +1361,7 @@ class App(FeatureMixin):
                 if raw_bytes is None and isinstance(m.get("body"), str):
                     raw_bytes = m["body"].encode("latin-1", errors="replace")
                 self.store.set_raw_body(mail_id, raw_bytes)
+                _maybe_ingest_wp_bulletin(self.store, getattr(self, "config", None), mail_id, raw_bytes)
                 live_counts["pop"] += 1
                 self.status.set(
                     f"Receiving… (text: {live_counts['text']}, POP3: {live_counts['pop']}, skipped: {live_counts['skipped']})"
@@ -1322,36 +1386,41 @@ class App(FeatureMixin):
 
         def work():
             items, errors, skipped = [], [], 0
-            with self.connection.use(cfg) as s:
-                rows = list(s.mine())
-                for fetch_name, fn in (("bulletins", getattr(s, "bulletins", None)),
-                                       ("traffic", getattr(s, "traffic", None))):
-                    if callable(fn):
-                        try:
-                            rows.extend(fn())
-                        except BpqError as exc:
-                            errors.append(f"{fetch_name}: {exc}")
-                seen_numbers = set()
-                for row in rows:
-                    num = row["number"]
-                    if num in seen_numbers:
-                        continue
-                    seen_numbers.add(num)
-                    old = known.get(num)
-                    if old and old["subject"] == row["subject"] and old["sender"] == row["sender"] and old["date"].startswith(row["date"]):
-                        skipped += 1
-                        self._emit_sync_event("terminal_skip", num)
-                        continue
-                    try:
-                        msg = s.read(num)
-                        if old and old["bid"] == msg["bid"]:
+            active_session = None
+            try:
+                with self.connection.use(cfg) as s:
+                    active_session = s
+                    rows = list(s.mine())
+                    for fetch_name, fn in (("bulletins", getattr(s, "bulletins", None)),
+                                           ("traffic", getattr(s, "traffic", None))):
+                        if callable(fn):
+                            try:
+                                rows.extend(fn())
+                            except BpqError as exc:
+                                errors.append(f"{fetch_name}: {exc}")
+                    seen_numbers = set()
+                    for row in rows:
+                        num = row["number"]
+                        if num in seen_numbers:
+                            continue
+                        seen_numbers.add(num)
+                        old = known.get(num)
+                        if old and old["subject"] == row["subject"] and old["sender"] == row["sender"] and old["date"].startswith(row["date"]):
                             skipped += 1
                             self._emit_sync_event("terminal_skip", num)
                             continue
-                        items.append((num, msg))
-                        self._emit_sync_event("terminal_msg", (num, msg))
-                    except BpqError as exc:
-                        errors.append(f"#{num}: {exc}")
+                        try:
+                            msg = s.read(num)
+                            if old and old["bid"] == msg["bid"]:
+                                skipped += 1
+                                self._emit_sync_event("terminal_skip", num)
+                                continue
+                            items.append((num, msg))
+                            self._emit_sync_event("terminal_msg", (num, msg))
+                        except BpqError as exc:
+                            errors.append(f"#{num}: {exc}")
+            finally:
+                _disconnect_mail_session(active_session, cfg, consolelog)
             pop_items = []
             if cfg.attachment_pop_enabled:
                 pop_errors = []
@@ -1824,6 +1893,17 @@ class App(FeatureMixin):
             if files:
                 self.store.set_attachments(mid, files)
             self.store.update(mid, b2f_complete=1)
+            raw_bytes = m.get("raw_bytes")
+            if raw_bytes is None and isinstance(body, str):
+                raw_bytes = body.encode("latin-1", errors="replace")
+            if hasattr(self.store, "set_raw_body"):
+                self.store.set_raw_body(mid, raw_bytes)
+            _maybe_ingest_wp_bulletin(
+                self.store,
+                getattr(self, "config", None),
+                {"id": mid, "to": recipient, "recipient": recipient, "body": body, "raw_bytes": raw_bytes},
+                raw_bytes,
+            )
             consolelog.record(f"B2F import: added #{mid} with {len(files)} file(s) ({mid_val})")
             received += 1
         return received

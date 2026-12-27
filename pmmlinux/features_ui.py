@@ -252,6 +252,7 @@ Press Escape to cancel a dialog. Press F1 to open this guide.""", printable=Fals
         frame.pack(fill="both", expand=True)
         bools = {}
         for key, label in [("check_at_startup", "Check for mail at startup"),
+                           ("disconnect_on_complete", "Disconnect after mail check completes"),
                            ("auto_poll", "Automatically check for mail"),
                            ("auto_send", "Send queued mail automatically during checks"),
                            ("show_send_now", "Show Send now in the composer"),

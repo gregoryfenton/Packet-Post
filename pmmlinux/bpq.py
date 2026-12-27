@@ -43,6 +43,7 @@ class Config:
     operator_locator: str = ""
     auto_poll: bool = False
     check_at_startup: bool = True
+    disconnect_on_complete: bool = True
     poll_minutes: int = 15
     auto_send: bool = False
     show_send_now: bool = True
@@ -291,9 +292,27 @@ class Session:
                 self.sock.close()
             raise
 
+    def quit(self):
+        try:
+            if self.sock:
+                try:
+                    self.term.line("B")
+                except Exception:
+                    pass
+                self.term.trace("session", "Sent BBS disconnect (B)")
+        finally:
+            if self.sock:
+                try:
+                    self.sock.close()
+                except Exception:
+                    pass
+                self.sock = None
+
+    def disconnect(self):
+        self.quit()
+
     def __exit__(self, *_):
-        if self.sock:
-            self.sock.close()
+        self.quit()
 
     def command(self, command):
         self.term.line(command)
