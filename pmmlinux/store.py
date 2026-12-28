@@ -78,6 +78,7 @@ class Store:
           name TEXT NOT NULL, data BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS pop_seen (node TEXT NOT NULL, uid TEXT NOT NULL, PRIMARY KEY(node,uid));
         CREATE TABLE IF NOT EXISTS mail_reports (id INTEGER PRIMARY KEY, date TEXT NOT NULL, details TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sync_state (node TEXT PRIMARY KEY, last_num INTEGER NOT NULL DEFAULT 0);
         """)
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(mail)")}
         for name, definition in (("stored_at", "TEXT NOT NULL DEFAULT ''"),
@@ -163,8 +164,17 @@ class Store:
                                 [(mail_id, name, data) for name, data in files])
 
     def find_bid(self, node, bid):
-        return self.db.execute("SELECT * FROM mail WHERE node=? AND bid=? AND folder IN ('Inbox','Trash','Archive') LIMIT 1",
-                               (node, bid)).fetchone()
+        bid_clean = (bid or "").strip()
+        if not bid_clean:
+            return None
+        return self.db.execute(
+            """SELECT * FROM mail
+               WHERE lower(node)=lower(?) AND lower(bid)=lower(?) AND bid<>''
+                 AND folder IN ('Inbox','Trash','Archive','Sent')
+               ORDER BY CASE folder WHEN 'Inbox' THEN 0 WHEN 'Archive' THEN 1 WHEN 'Sent' THEN 2 ELSE 3 END, id DESC
+               LIMIT 1""",
+            (node, bid_clean),
+        ).fetchone()
 
     def find_b2f_bid(self, node, bid):
         return self.db.execute(
@@ -390,6 +400,17 @@ class Store:
     def latest_mail_report(self):
         row = self.db.execute("SELECT date,details FROM mail_reports ORDER BY id DESC LIMIT 1").fetchone()
         return (row["date"], json.loads(row["details"])) if row else None
+
+    def get_last_num(self, node):
+        row = self.db.execute("SELECT last_num FROM sync_state WHERE node=?", (node,)).fetchone()
+        return int(row["last_num"]) if row else 0
+
+    def set_last_num(self, node, last_num):
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO sync_state(node, last_num) VALUES (?, ?)",
+                (node, max(0, int(last_num))),
+            )
 
     def records(self, table):
         if table not in ("contacts", "templates", "profiles"):

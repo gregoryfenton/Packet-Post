@@ -62,6 +62,7 @@ class Config:
     thread_view: bool = False
     archive_days: int = 90
     bulletin_command: str = "LB"
+    bulletin_since_command: str = "LB {number}-"
     info_command: str = "I"
     wp_call_command: str = "I {query}"
     wp_bbs_command: str = "I@ {query}"
@@ -330,8 +331,15 @@ class Session:
     def mine(self):
         return parse_list(self.command(self.config.list_command))
 
-    def bulletins(self):
+    def bulletins(self, since_number=0):
         cmd = (self.config.bulletin_command or "LB").strip()
+        since_tpl = (getattr(self.config, "bulletin_since_command", "") or "").strip()
+        if since_number and int(since_number) > 0 and since_tpl:
+            since_cmd = since_tpl.format(number=int(since_number))
+            try:
+                return parse_list(self.command(since_cmd))
+            except BpqError:
+                return parse_list(self.command(cmd))
         return parse_list(self.command(cmd))
 
     def traffic(self):

@@ -1316,8 +1316,11 @@ class App(FeatureMixin):
         self._ensure_live_state()
         cfg = Config(**asdict(self.config))
         node = node_id(cfg)
-        known = {r["number"]: dict(r) for folder in ("Inbox", "Trash", "Archive") for r in self.store.list(folder)
-                 if r["node"] == node and r["number"] is not None}
+        known_rows = [dict(r) for folder in ("Inbox", "Trash", "Archive", "Sent")
+                      for r in self.store.list(folder) if r["node"].casefold() == node.casefold()]
+        known = {r["number"]: r for r in known_rows if r["number"] is not None}
+        known_by_bid = {r["bid"].strip().upper(): r for r in known_rows if (r["bid"] or "").strip()}
+        prev_last_num = self.store.get_last_num(node)
         seen = self.store.seen_pop(node) if cfg.attachment_pop_enabled else set()
         committed_terminal = set()
         committed_pop = set()
@@ -1390,6 +1393,8 @@ class App(FeatureMixin):
             elif event_type == "pop3_msg":
                 uid, msg = payload
                 commit_pop_msg(uid, msg)
+            elif event_type == "terminal_last_num":
+                self.store.set_last_num(node, payload)
 
         self._live_event_handler = on_sync_event
 
@@ -1400,34 +1405,55 @@ class App(FeatureMixin):
                 with self.connection.use(cfg) as s:
                     active_session = s
                     rows = list(s.mine())
+                    listed_nums = [r.get("number") for r in rows if isinstance(r.get("number"), int)]
+                    listed_max = max(listed_nums, default=0)
+                    rollover_hint = bool(listed_nums) and listed_max < prev_last_num and not (set(known) & set(listed_nums))
+                    since_num = 0 if rollover_hint else prev_last_num
                     for fetch_name, fn in (("bulletins", getattr(s, "bulletins", None)),
                                            ("traffic", getattr(s, "traffic", None))):
                         if callable(fn):
                             try:
-                                rows.extend(fn())
+                                if fetch_name == "bulletins":
+                                    try:
+                                        rows.extend(fn(since_number=since_num))
+                                    except TypeError:
+                                        rows.extend(fn())
+                                else:
+                                    rows.extend(fn())
                             except BpqError as exc:
                                 errors.append(f"{fetch_name}: {exc}")
                     seen_numbers = set()
+                    max_num = 0 if rollover_hint else prev_last_num
                     for row in rows:
                         num = row["number"]
                         if num in seen_numbers:
                             continue
                         seen_numbers.add(num)
-                        old = known.get(num)
-                        if old and old["subject"] == row["subject"] and old["sender"] == row["sender"] and old["date"].startswith(row["date"]):
+                        if num > max_num:
+                            max_num = num
+                        old = None if rollover_hint else known.get(num)
+                        if old and (
+                            (old["subject"] or "").strip() == (row["subject"] or "").strip()
+                            and (old["sender"] or "").split("@", 1)[0].strip().casefold() == (row["sender"] or "").split("@", 1)[0].strip().casefold()
+                            and (old["kind"] or "").strip().upper()[:1] == (row["kind"] or "").strip().upper()[:1]
+                        ):
                             skipped += 1
                             self._emit_sync_event("terminal_skip", num)
                             continue
                         try:
                             msg = s.read(num)
-                            if old and old["bid"] == msg["bid"]:
+                            bid_u = (msg.get("bid") or "").strip().upper()
+                            if (old and bid_u and (old["bid"] or "").strip().upper() == bid_u) or (bid_u and bid_u in known_by_bid):
                                 skipped += 1
                                 self._emit_sync_event("terminal_skip", num)
                                 continue
+                            if bid_u:
+                                known_by_bid[bid_u] = msg
                             items.append((num, msg))
                             self._emit_sync_event("terminal_msg", (num, msg))
                         except BpqError as exc:
                             errors.append(f"#{num}: {exc}")
+                    self._emit_sync_event("terminal_last_num", max_num)
             finally:
                 _disconnect_mail_session(active_session, cfg, consolelog)
             pop_items = []
@@ -1443,7 +1469,7 @@ class App(FeatureMixin):
                     errors.extend(f"POP3 attachments: {msg}" for msg in pop_errors)
                 except Exception as exc:
                     errors.append(f"POP3 attachments: {exc}")
-            return items, errors, skipped, pop_items
+            return items, errors, skipped, pop_items, max_num
 
         def done(result, error):
             background = self.background
@@ -1456,7 +1482,7 @@ class App(FeatureMixin):
                     if not background:
                         messagebox.showerror("Receive", error)
                     return
-                items, errors, skipped, pop_items = result
+                items, errors, skipped, pop_items, _max_num = result
                 self.mail_report.skipped += skipped
                 self.mail_report.errors.extend(errors)
                 self.sync_summary = f"Sent {sent_count} · Text received {len(items)} · Skipped {skipped}"
